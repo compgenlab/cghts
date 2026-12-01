@@ -7,9 +7,9 @@ import (
 	"testing"
 )
 
-// An archive bound before the gtset rename carries its manifest as
-// gtstore.json.gz. Only the file name changed, so it must still open, and the
-// next write moves it to the current name.
+// An archive bound while the CLI was called gtset carries its manifest as
+// gtset.json.gz. Only the file name changed, so it must still open, and the
+// next write moves it back to gtstore.json.gz.
 func TestArchiveUnderThePreviousMarkerNameStillOpens(t *testing.T) {
 	ctx := context.Background()
 	dir := buildSet(t, []string{"chr1", "chr2"}, []string{"S1", "S2"})
