@@ -105,6 +105,7 @@ func TestWriterRoundtrip(t *testing.T) {
 					t.Errorf("record %d:\n  got:  %s\n  want: %s", i, gotRecords[i], expected)
 				}
 			}
+			samtoolsAgrees(t, cramFile, refFile, header, records)
 		})
 	}
 }
@@ -230,20 +231,7 @@ func TestWriterFileRoundtrip(t *testing.T) {
 				}
 			}
 
-			// Also verify samtools can read it (if available).
-			if _, err := exec.LookPath("samtools"); err == nil {
-				absRefFile, _ := filepath.Abs(refFile)
-				cmd := exec.Command("samtools", "view", "-T", absRefFile, cramFile)
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Errorf("samtools view failed: %v\noutput: %s", err, string(out))
-				} else {
-					lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-					if len(lines) != len(manyRecords) {
-						t.Errorf("samtools got %d records, want %d", len(lines), len(manyRecords))
-					}
-				}
-			}
+			samtoolsAgrees(t, cramFile, refFile, origHeader, manyRecords)
 		})
 	}
 }
@@ -353,20 +341,7 @@ func TestUnmappedRoundtrip(t *testing.T) {
 				}
 			}
 
-			// Verify samtools can also read it.
-			if _, err := exec.LookPath("samtools"); err == nil {
-				absRefFile, _ := filepath.Abs(refFile)
-				cmd := exec.Command("samtools", "view", "-T", absRefFile, cramFile)
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Errorf("samtools view failed: %v\noutput: %s", err, string(out))
-				} else {
-					lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-					if len(lines) != len(records) {
-						t.Errorf("samtools got %d records, want %d", len(lines), len(records))
-					}
-				}
-			}
+			samtoolsAgrees(t, cramFile, refFile, header, records)
 		})
 	}
 }
@@ -507,6 +482,8 @@ func TestTagRoundtrip(t *testing.T) {
 					}
 				}
 			}
+			// Exact, floats included: no tolerance needed against samtools.
+			samtoolsAgrees(t, cramFile, refFile, header, records)
 		})
 	}
 }
@@ -590,6 +567,8 @@ func TestEmbeddedRefRoundtrip(t *testing.T) {
 					t.Errorf("record %d Cigar: got %q, want %q", i, g.Cigar, want.Cigar)
 				}
 			}
+			// No reference given to samtools either: it must use the embedded one.
+			samtoolsAgrees(t, cramFile, "", header, records)
 		})
 	}
 }
@@ -650,20 +629,55 @@ func TestWriterSamtoolsReadable(t *testing.T) {
 				t.Fatalf("Close: %v", err)
 			}
 
-			// Verify samtools can read it.
-			cmd := exec.Command("samtools", "view", "-T", absRefFile, cramFile)
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				// Log the file for debugging.
-				stat, _ := os.Stat(cramFile)
-				t.Logf("CRAM file size: %d", stat.Size())
-				t.Fatalf("samtools view failed: %v\noutput: %s", err, string(out))
-			}
-
-			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			if len(lines) != len(records) {
-				t.Errorf("samtools got %d records, want %d\noutput: %s", len(lines), len(records), string(out))
-			}
+			samtoolsAgrees(t, cramFile, absRefFile, hdr, records)
 		})
+	}
+}
+
+// samtoolsAgrees checks a CRAM that cghts wrote against samtools: samtools
+// view of the CRAM must print exactly what samtools view prints for the same
+// header and records written as SAM. Reading back through cghts alone cannot
+// catch a writer and reader that share a mistake; samtools is the reference.
+// refFile "" gives samtools no reference, so an embedded one must serve.
+// Without samtools on PATH it logs and returns, leaving the caller's own
+// checks as the test.
+func samtoolsAgrees(t *testing.T, cramFile, refFile string, header *htsio.SamHeader, records []*htsio.SamRecord) {
+	t.Helper()
+	if _, err := exec.LookPath("samtools"); err != nil {
+		t.Log("samtools not on PATH; CRAM not checked against samtools")
+		return
+	}
+	var b strings.Builder
+	b.WriteString(header.Text())
+	for _, r := range records {
+		b.WriteString(r.String() + "\n")
+	}
+	sam := filepath.Join(t.TempDir(), "want.sam")
+	if err := os.WriteFile(sam, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	view := func(path string) []string {
+		// decode_md=0: htslib otherwise computes MD (and NM) from the reference
+		// for a CRAM that did not store them, which the SAM never has. Off, a
+		// tag cghts failed to store shows up as missing instead of regenerated.
+		args := []string{"view", "--input-fmt-option", "decode_md=0"}
+		if refFile != "" {
+			abs, _ := filepath.Abs(refFile)
+			args = append(args, "-T", abs)
+		}
+		out, err := exec.Command("samtools", append(args, path)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("samtools view %s: %v\n%s", filepath.Base(path), err, out)
+		}
+		return strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+	}
+	got, want := view(cramFile), view(sam)
+	if len(got) != len(want) {
+		t.Fatalf("samtools reads %d records from the CRAM, %d from the SAM", len(got), len(want))
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Errorf("record %d differs, read by samtools:\n CRAM %s\n SAM  %s", i, got[i], want[i])
+		}
 	}
 }

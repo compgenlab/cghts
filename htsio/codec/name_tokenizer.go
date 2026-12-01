@@ -54,14 +54,20 @@ type descriptor struct {
 	pos  int
 }
 
+// maxTokReads bounds a tok3 block's read count. One block holds one slice's
+// names; htslib writes 10,000 reads per slice by default, and 4 Mi keeps a
+// crafted header's per-read slices to a few hundred megabytes at most.
+const maxTokReads = 1 << 22
+
 // DecodeNameTokenizer decodes a tok3 name-tokenizer block (CRAM v3.1 method 8)
 // and returns the reconstructed read names, each terminated by a NUL byte.
 //
 // The block begins with a 9-byte header: the uncompressed length and the read
 // count (both little-endian uint32) followed by a flag byte selecting the
-// entropy backend. Only the rANS Nx16 backend is supported; a block flagged for
-// arithmetic coding is rejected. The header is followed by per-token descriptor
-// streams, each compressed with [DecodeRansNx16], which are replayed to rebuild
+// entropy backend: rANS Nx16, or the adaptive arithmetic coder, which htslib
+// uses for CRAM 3.1 archive profiles. The header is followed by per-token
+// descriptor streams, each compressed with that backend ([DecodeRansNx16] or
+// [DecodeArithDynamic]), which are replayed to rebuild
 // names token by token using DUP, DIFF, MATCH, and delta operations against
 // previously decoded names.
 //
@@ -76,17 +82,20 @@ func DecodeNameTokenizer(data []byte) ([]byte, error) {
 	nreads := int(binary.LittleEndian.Uint32(data[4:8]))
 	useArith := data[8]
 
+	decodeStream := DecodeRansNx16
 	if useArith != 0 {
-		return nil, fmt.Errorf("tok3: arithmetic coding not supported (only rANS)")
+		decodeStream = DecodeArithDynamic
 	}
 
-	// nreads is attacker-controlled and is used to size several per-read slices
-	// below. Each read must contribute at least one byte to the token streams
-	// (every read ends with an explicit end token), so nreads can never exceed
-	// the encoded length; reject anything larger before allocating to avoid a
-	// huge make() on a crafted header.
-	if nreads < 0 || nreads > len(data) {
-		return nil, fmt.Errorf("tok3: implausible read count %d for %d bytes of input", nreads, len(data))
+	// nreads is attacker-controlled and sizes several per-read slices below,
+	// so it is bounded before allocating. It cannot exceed ulen, the
+	// uncompressed length, since every name ends in a NUL. It used to be
+	// bounded by the *compressed* length instead, on the theory that every
+	// read costs at least a byte there -- but regular names compress far
+	// below that (htslib packs 6,000 names r00000..r05999 into 115 bytes), so
+	// valid CRAM 3.1 files were refused. maxTokReads caps a crafted ulen.
+	if nreads < 0 || nreads > int(ulen) || nreads > maxTokReads {
+		return nil, fmt.Errorf("tok3: implausible read count %d for %d bytes of names", nreads, ulen)
 	}
 
 	ctx := &nameContext{
@@ -179,7 +188,7 @@ func DecodeNameTokenizer(data []byte) ([]byte, error) {
 
 		// Decompress using rANS Nx16.
 		compData := data[o : o+int(clen)]
-		decompressed, err := DecodeRansNx16(compData)
+		decompressed, err := decodeStream(compData)
 		if err != nil {
 			return nil, fmt.Errorf("tok3: decompressing descriptor %d: %w", idx, err)
 		}

@@ -255,6 +255,14 @@ func (b *Reader) iterChunks(chunks []tabix.Chunk, refID, start, end int) iter.Se
 				// Record position (0-based).
 				recStart := rec.Pos - 1
 				recEnd := recStart + htsio.CigarRefLen(rec.Cigar)
+				if recEnd == recStart {
+					// No reference consumed -- an unmapped read placed beside
+					// its mate, or a CIGAR of only insertions and clips. htslib
+					// (bam_endpos) gives such a record one base, its position,
+					// so a region starting there includes it; zero width
+					// dropped it, and only when the region began on that base.
+					recEnd = recStart + 1
+				}
 
 				if recEnd <= start {
 					continue // before query region

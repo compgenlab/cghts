@@ -2,6 +2,7 @@ package htsio_test
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -286,7 +287,20 @@ func TestBamQueryMatchesSamtools(t *testing.T) {
 			path, contigs := bigSortedBAM(t, index)
 			r := rand.New(rand.NewPCG(9, 10))
 			var regions []region
-			for c, n := range contigs {
+			// Starting exactly on an unmapped read placed beside its mate: it
+			// covers one base there, as htslib's bam_endpos says, and was
+			// dropped when it covered none.
+			for _, l := range lines(samtools(t, "view", "-f", "4", path)) {
+				f := strings.Split(l, "\t")
+				if f[2] != "*" {
+					var p int
+					fmt.Sscan(f[3], &p)
+					regions = append(regions, region{f[2], p - 1, p + 50}, region{f[2], p - 1, p})
+				}
+			}
+			names := slices.Sorted(maps.Keys(contigs)) // map order would vary the regions run to run
+			for _, c := range names {
+				n := contigs[c]
 				regions = append(regions, region{c, 0, n}, region{c, 0, 1}, region{c, n - 50, n})
 				for range 120 {
 					s := r.IntN(n)

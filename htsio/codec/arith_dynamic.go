@@ -370,9 +370,12 @@ func arithUncompressO1RLE(data []byte, outSize uint32) ([]byte, error) {
 				break
 			}
 		}
+		// run-- was missing here (the order-0 decoder has it), so the first
+		// run filled the rest of the output with one symbol.
 		for run > 0 && i+1 < outSize {
 			i++
 			out[i] = last
+			run--
 		}
 		ctx = last
 	}
