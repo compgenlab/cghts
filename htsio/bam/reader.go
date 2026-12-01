@@ -624,7 +624,7 @@ func decodeTags(data []byte) (map[string]htsio.SamTag, []string) {
 				return tags, order
 			}
 			bits := binary.LittleEndian.Uint32(data[pos:])
-			samTag = htsio.SamTag{Type: 'f', Value: strconv.FormatFloat(float64(math.Float32frombits(bits)), 'g', -1, 32)}
+			samTag = htsio.SamTag{Type: 'f', Value: htsio.FormatFloatTag(math.Float32frombits(bits))}
 			pos += 4
 
 		case 'Z': // NUL-terminated string
@@ -718,7 +718,7 @@ func decodeArrayTag(data []byte, pos int) (htsio.SamTag, int) {
 				return htsio.SamTag{Type: 'B', Value: sb.String()}, pos
 			}
 			bits := binary.LittleEndian.Uint32(data[pos:])
-			sb.WriteString(strconv.FormatFloat(float64(math.Float32frombits(bits)), 'g', -1, 32))
+			sb.WriteString(htsio.FormatFloatArrayElem(math.Float32frombits(bits)))
 			pos += 4
 		default:
 			// Unknown array element type. Bail out rather than spinning for

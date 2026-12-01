@@ -2,6 +2,7 @@ package bam
 
 import (
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -159,9 +160,7 @@ func TestSortedWriterKeepsTags(t *testing.T) {
 // (name, byte order), line for line, ties included: samtools keeps ties in
 // input order, as this writer does. Run in memory and spilled.
 func TestSortedWriterMatchesSamtools(t *testing.T) {
-	if _, err := exec.LookPath("samtools"); err != nil {
-		t.Skip("samtools not available")
-	}
+	reftool.Require(t, "samtools")
 	recs := sortInput(400)
 	var body strings.Builder
 	for _, l := range sortHeader().Lines {

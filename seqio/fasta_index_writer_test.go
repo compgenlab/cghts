@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"io"
 	"math/rand"
 	"os"
@@ -59,11 +60,7 @@ func bgzipTo(t *testing.T, path, body string) {
 // htslib's own writer.
 func samtools(t *testing.T) string {
 	t.Helper()
-	p, err := exec.LookPath("samtools")
-	if err != nil {
-		t.Skip("samtools not installed; skipping the htslib byte comparison")
-	}
-	return p
+	return reftool.Require(t, "samtools")
 }
 
 // The index has to be usable, which means the reader in this package must read

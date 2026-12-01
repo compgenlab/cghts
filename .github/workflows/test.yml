@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
 
 # Read-only: this only checks code.
 permissions:
@@ -30,12 +32,15 @@ jobs:
 
       # htslib's own tools are the reference implementation the formats are
       # checked against: the SAM/BAM/CRAM tests compare with samtools, the
-      # BGZF tests with bgzip (in the tabix package), and the tabix tests with
-      # htslib's tabix. Each skips without its tool, so a local run without
-      # them still passes -- which is why CI must install them, or those
-      # comparisons would silently never run. bcftools is there for VCF checks.
+      # BGZF tests with bgzip (in the tabix package), the tabix tests with
+      # htslib's tabix, the VCF tests with bcftools, and the codec tests with
+      # htscodecs itself, through a small decoder built here.
       - name: Install htslib tools
-        run: sudo apt-get update && sudo apt-get install -y samtools tabix bcftools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y samtools tabix bcftools libhtscodecs-dev gcc
+          gcc -O1 -o "$RUNNER_TEMP/hdec" htsio/codec/testdata/htscodecs/hdec.c -lhtscodecs
+          echo "HTSCODECS_DECODER=$RUNNER_TEMP/hdec" >> "$GITHUB_ENV"
 
       - name: Check formatting
         run: |
@@ -49,5 +54,37 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run tests
-        run: go test ./...
+      # A reference test skips when its tool is missing, so a run without
+      # htslib still passes locally. Here a missing tool fails instead
+      # (internal/reftool): if one vanished from the image, every comparison
+      # against it would otherwise skip and this job would stay green.
+      #
+      # Pull requests run -short: every test, the slow reference comparisons
+      # cut down (fewer fixtures, reads and regions). Pushes to main -- every
+      # merge -- and tags run them in full, plus the randomized comparisons'
+      # wider seed sweep (CGHTS_SEED_SWEEP) and the real-data tests
+      # (CGHTS_REAL_DATA): 1000 Genomes reads, fetched from IGSR and EBI on
+      # first use (internal/kgdata), never kept in the repository, and cached
+      # here between runs. The cache key is the fixture's definition, so a
+      # new version of it is fetched afresh.
+      - name: Run tests (pull request, -short)
+        if: github.event_name == 'pull_request'
+        env:
+          CGHTS_REQUIRE_REFERENCE_TOOLS: "1"
+        run: go test -short ./...
+
+      - name: Cache the real-data fixture
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cghts-testdata
+          key: cghts-testdata-${{ hashFiles('internal/kgdata/kgdata.go') }}
+
+      - name: Run tests (main and tags, full)
+        if: github.event_name != 'pull_request'
+        env:
+          CGHTS_REQUIRE_REFERENCE_TOOLS: "1"
+          CGHTS_SEED_SWEEP: "1"
+          CGHTS_REAL_DATA: "1"
+          CGHTS_TESTDATA_DIR: ${{ runner.temp }}/cghts-testdata
+        run: go test -timeout 30m ./...

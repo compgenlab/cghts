@@ -209,7 +209,11 @@ func TestCRAMQueryMatchesSamtoolsSpans(t *testing.T) {
 		line string
 	}
 	var recs []rec
-	for i := range 3000 {
+	nreads := 3000
+	if testing.Short() {
+		nreads = 800 // pull requests; pushes to main run the full set
+	}
+	for i := range nreads {
 		cigar, span := "100M", 100
 		switch i % 10 {
 		case 1:
@@ -270,7 +274,11 @@ func TestCRAMQueryMatchesSamtoolsSpans(t *testing.T) {
 			regions = append(regions, region{x.pos - 1 + 5000, x.pos - 1 + 5010}) // inside the intron
 		}
 	}
-	for range 150 {
+	nregions := 150
+	if testing.Short() {
+		nregions = 40
+	}
+	for range nregions {
 		s := r.IntN(100000)
 		regions = append(regions, region{s, min(100000, s+1+r.IntN(5000))})
 	}

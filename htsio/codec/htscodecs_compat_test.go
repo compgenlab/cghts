@@ -3,6 +3,7 @@ package codec
 import (
 	"bytes"
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -36,6 +37,28 @@ func TestArithPackRLEOrder1FromHtslib(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Errorf("decoded %d bytes differing from htscodecs' %d", len(got), len(want))
+	}
+}
+
+// An htslib-written block: rANS Nx16, RLE, 32-way interleaving. The RLE
+// meta is coded at the block's own width; decoding it 4-way gave the right
+// length but the wrong run lengths, and samtools' default CRAM 3.1 failed to
+// read once a slice was large enough for htslib to choose this.
+func TestNx16RLEX32FromHtslib(t *testing.T) {
+	in, err := os.ReadFile("testdata/htscodecs/nx16_rle_x32.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile("testdata/htscodecs/nx16_rle_x32.out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in[0] != ransOrderRLE|ransOrderX32 {
+		t.Fatalf("fixture flags %02x, want RLE|X32", in[0])
+	}
+	got, err := DecodeRansNx16(in)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Errorf("decoded %d bytes (%v), htscodecs %d", len(got), err, len(want))
 	}
 }
 
@@ -103,10 +126,7 @@ func TestTok3FirstNameDistanceZero(t *testing.T) {
 //
 // and skips otherwise. It found every bug the tests above pin.
 func TestEncodersAgreeWithHtscodecs(t *testing.T) {
-	bin := os.Getenv("HTSCODECS_DECODER")
-	if bin == "" {
-		t.Skip("HTSCODECS_DECODER not set; see the comment for how to build the decoder")
-	}
+	bin := reftool.Env(t, "HTSCODECS_DECODER", "an htscodecs decoder built from testdata/htscodecs/hdec.c")
 	decode := func(method string, in []byte) ([]byte, error) {
 		cmd := exec.Command(bin, method)
 		cmd.Stdin = bytes.NewReader(in)

@@ -2,12 +2,15 @@ package htsio_test
 
 import (
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -23,9 +26,7 @@ import (
 
 func needSamtools(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath("samtools"); err != nil {
-		t.Skip("samtools not on PATH; it is the reference these tests compare against")
-	}
+	reftool.Require(t, "samtools")
 }
 
 func samtools(t *testing.T, args ...string) string {
@@ -189,7 +190,11 @@ func bigSortedBAM(t *testing.T, index string) (string, map[string]int) {
 	}
 	seq := strings.Repeat("ACGT", 25)
 	qual := strings.Repeat("I", 100)
-	for i := range 20000 {
+	nreads := 20000
+	if testing.Short() {
+		nreads = 4000 // pull requests; pushes to main run the full set
+	}
+	for i := range nreads {
 		c := names[r.IntN(len(names))]
 		cigar, span := "100M", 100
 		switch i % 50 {
@@ -302,7 +307,11 @@ func TestBamQueryMatchesSamtools(t *testing.T) {
 			for _, c := range names {
 				n := contigs[c]
 				regions = append(regions, region{c, 0, n}, region{c, 0, 1}, region{c, n - 50, n})
-				for range 120 {
+				nr := 120
+				if testing.Short() {
+					nr = 30
+				}
+				for range nr {
 					s := r.IntN(n)
 					w := 1 + r.IntN(20_000)
 					if r.IntN(4) == 0 {
@@ -313,5 +322,71 @@ func TestBamQueryMatchesSamtools(t *testing.T) {
 			}
 			check(t, path, regions, len(regions)/4)
 		})
+	}
+}
+
+// Float tags read from BAM and CRAM print exactly as samtools prints them:
+// a scalar f with C's %g, a B:f array element with htslib's kputd. The
+// values cover zeros of both signs, NaN and the infinities, denormals, the
+// edges of kputd's own rounding range (1e-4 and 999999), values that round
+// to a seventh digit, ties for its round-half-even step, and thousands of
+// random float32s across every exponent.
+func TestFloatTagsMatchSamtools(t *testing.T) {
+	needSamtools(t)
+	r := rand.New(rand.NewPCG(41, 42))
+	vals := []string{"0", "-0", "nan", "inf", "-inf", "1e-45", "1.17549435e-38", "3.4028235e+38",
+		"0.0001", "9.9999997e-05", "0.00010000001", "999999", "999999.5", "999999.4", "1000000",
+		"0.5", "1.5", "2.5", "0.0099999998", "0.099999994", "123456.5", "12345.65", "0.1", "-7.22455",
+		"1", "10", "100", "1e+06", "5e-05", "-0.00010001"}
+	for range 3000 {
+		f := float32(math.Ldexp(r.Float64()+0.5, r.IntN(260)-130))
+		if r.IntN(2) == 0 {
+			f = -f
+		}
+		vals = append(vals, strconv.FormatFloat(float64(f), 'g', -1, 32))
+	}
+	var b strings.Builder
+	b.WriteString("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100000\n")
+	for i := 0; i < len(vals); i += 5 {
+		arr := vals[i:min(i+5, len(vals))]
+		fmt.Fprintf(&b, "f%05d\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\tXF:f:%s\tXB:B:f,%s\n", i, vals[i], strings.Join(arr, ","))
+	}
+	dir := t.TempDir()
+	sam := filepath.Join(dir, "f.sam")
+	if err := os.WriteFile(sam, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ref, _ := filepath.Abs("cram/testdata/ref.fa")
+	for _, f := range []struct{ name, flag string }{{"bam", "-b"}, {"cram", "-C"}} {
+		out := filepath.Join(dir, "f."+f.name)
+		samtools(t, "view", "--no-PG", f.flag, "-T", ref, "-o", out, sam)
+		want := lines(samtools(t, "view", "-T", ref, out))
+		rd, err := htsio.NewSamReader(out, htsio.NewSamReaderOpts().RefPath(ref))
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := 0
+		for rec, err := range rd.Records() {
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tag := range []string{"XF", "XB"} {
+				w := strings.Split(want[i], "\t")
+				var wv string
+				for _, fld := range w[11:] {
+					if strings.HasPrefix(fld, tag+":") {
+						wv = fld[5:]
+					}
+				}
+				if got := rec.Tags[tag].Value; got != wv {
+					t.Errorf("%s %s %s: cghts %q, samtools %q", f.name, rec.ReadName, tag, got, wv)
+				}
+			}
+			i++
+		}
+		rd.Close()
+		if i != len(want) {
+			t.Fatalf("%s: %d records, samtools %d", f.name, i, len(want))
+		}
 	}
 }

@@ -321,9 +321,19 @@ func (cw *Writer) flush() error {
 		if cr.alignPos > 0 && cr.alignPos < minPos {
 			minPos = cr.alignPos
 		}
-		endPos := cr.alignPos + cr.readLen
-		if endPos > maxEndPos {
-			maxEndPos = endPos
+		// The slice's span must cover each record's alignment -- where its
+		// CIGAR ends on the reference, not its start plus the read length,
+		// which a splice or deletion makes too short: htslib then refused
+		// the slice ("CIGAR extends beyond slice reference extents"). A
+		// record with no reference extent covers its one base.
+		if cr.alignPos > 0 {
+			endPos := cr.alignPos + 1 // 1-based, exclusive
+			if rec.Flag&0x4 == 0 && rec.Cigar != "*" {
+				endPos = int32(htsio.CigarAlignEnd(int(cr.alignPos), rec.Cigar)) + 1
+			}
+			if endPos > maxEndPos {
+				maxEndPos = endPos
+			}
 		}
 	}
 	if minPos == 0x7FFFFFFF {
@@ -375,6 +385,18 @@ func (cw *Writer) samToCram(rec *htsio.SamRecord, multiRef bool) cramRecord {
 
 	if rec.Seq == "*" {
 		cr.readLen = 0
+		if rec.Flag&0x4 == 0 && rec.Cigar != "*" {
+			// A mapped record with no SEQ (aligners write secondaries so):
+			// as htslib does, store the read length the CIGAR implies -- the
+			// decoder rebuilds the CIGAR from it and the features -- and,
+			// from CRAM 3.0, flag the sequence as absent so it reads back
+			// as "*". Length 0 and no flag gave samtools a CIGAR it could not
+			// rebuild, and it refused the slice.
+			cr.readLen = int32(htsio.CigarQueryLen(rec.Cigar))
+			if cw.majorVersion() >= 3 {
+				cr.cramFlags |= 0x8
+			}
+		}
 	}
 
 	// Reference ID.
@@ -476,6 +498,13 @@ func (cw *Writer) buildFeatures(rec *htsio.SamRecord, cr *cramRecord) []cramFeat
 	}
 
 	seq := rec.Seq
+	if seq == "*" {
+		// No bases: insertions and soft clips are stored as N, as htslib
+		// stores them, and matches carry no substitutions.
+		seq = ""
+	}
+	noSeq := seq == ""
+	ns := func(n int) []byte { return []byte(strings.Repeat("N", n)) }
 
 	// Get reference sequence for substitution detection.
 	var refSeq []byte
@@ -521,7 +550,13 @@ func (cw *Writer) buildFeatures(rec *htsio.SamRecord, cr *cramRecord) []cramFeat
 				refPos++
 			}
 		case 'I':
-			if num == 1 && readPos < len(seq) {
+			if noSeq {
+				if num == 1 {
+					features = append(features, cramFeature{code: 'i', pos: int32(readPos + 1), base: 'N'})
+				} else {
+					features = append(features, cramFeature{code: 'I', pos: int32(readPos + 1), bases: ns(num)})
+				}
+			} else if num == 1 && readPos < len(seq) {
 				features = append(features, cramFeature{
 					code: 'i',
 					pos:  int32(readPos + 1),
@@ -552,7 +587,9 @@ func (cw *Writer) buildFeatures(rec *htsio.SamRecord, cr *cramRecord) []cramFeat
 			})
 			refPos += num
 		case 'S':
-			if readPos+num <= len(seq) {
+			if noSeq {
+				features = append(features, cramFeature{code: 'S', pos: int32(readPos + 1), bases: ns(num)})
+			} else if readPos+num <= len(seq) {
 				bases := make([]byte, num)
 				copy(bases, seq[readPos:readPos+num])
 				features = append(features, cramFeature{
@@ -1487,14 +1524,18 @@ func (cw *Writer) writeEOF() error {
 		return err
 	}
 
-	// v2 EOF container: matches htslib format.
-	// Block data is a minimal empty compression header: 3 empty maps.
-	minCompHdr := []byte{0x01, 0x00, 0x01, 0x00, 0x01, 0x00}
-	emptyBlock, err := cw.encodeBlock(blockContentCompressionHeader, 0, blockMethodRaw, minCompHdr)
-	if err != nil {
-		return err
+	// v2 EOF container: htslib's fixed 30 bytes, as for v3 above. It was
+	// built by the ordinary container writer, which stamped the running record
+	// count into the EOF container's counter field; htslib's EOF check
+	// compares bytes, so samtools quickcheck reported every cghts CRAM 2.1 as
+	// missing its EOF block.
+	eof := []byte{
+		0x0b, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f, 0xe0,
+		0x45, 0x4f, 0x46, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+		0x01, 0x00, 0x06, 0x06, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
 	}
-	return cw.writeContainer(-1, 0x454f46, 0, 0, 0, [][]byte{emptyBlock}, nil)
+	_, err := cw.w.Write(eof)
+	return err
 }
 
 // samTypeToBAMType converts a SAM tag type character to the BAM/CRAM internal type.
