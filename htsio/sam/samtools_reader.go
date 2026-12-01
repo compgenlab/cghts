@@ -142,7 +142,7 @@ func (r *SamtoolsReader) Records() iter.Seq2[*htsio.SamRecord, error] {
 		}
 
 		if r.nextLine != "" {
-			rec, err := parseSamLine(r.nextLine)
+			rec, err := htsio.ParseSamLine(r.nextLine)
 			r.nextLine = ""
 			if err != nil {
 				yield(nil, fmt.Errorf("parse SAM: %w", err))
@@ -164,7 +164,7 @@ func (r *SamtoolsReader) Records() iter.Seq2[*htsio.SamRecord, error] {
 				r.header.AddLine(line)
 				continue
 			}
-			rec, err := parseSamLine(line)
+			rec, err := htsio.ParseSamLine(line)
 			if err != nil {
 				yield(nil, fmt.Errorf("parse SAM: %w", err))
 				return
