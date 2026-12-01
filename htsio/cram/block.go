@@ -107,9 +107,6 @@ func readBlock(r io.Reader, majorVersion byte) (*block, error) {
 
 	// Decompress.
 	data, err := decompressBlock(method, compData, rawSize)
-	if DebugBlock != nil && err == nil && len(data) != int(rawSize) { // TEMP
-		DebugBlock(method, compData)
-	}
 	if err != nil {
 		return nil, fmt.Errorf("decompressing block (method=%d): %w", method, err)
 	}
@@ -192,5 +189,3 @@ func decompressLzma(data []byte) ([]byte, error) {
 	}
 	return io.ReadAll(r)
 }
-
-var DebugBlock func(byte, []byte) // TEMP
