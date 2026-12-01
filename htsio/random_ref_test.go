@@ -312,14 +312,24 @@ func randomSAM(t *testing.T, seed uint64, n int) string {
 // reference, without htslib adding MD/NM the input never had).
 func view(t *testing.T, path string, region ...string) []string {
 	t.Helper()
-	ref, _ := filepath.Abs(randRef)
+	return viewWith(t, randRef, path, region...)
+}
+
+func viewWith(t *testing.T, refPath, path string, region ...string) []string {
+	t.Helper()
+	ref, _ := filepath.Abs(refPath)
 	args := append([]string{"view", "--input-fmt-option", "decode_md=0", "-T", ref, path}, region...)
 	return lines(samtools(t, args...))
 }
 
 func readCghts(t *testing.T, path string) (*htsio.SamHeader, []*htsio.SamRecord) {
 	t.Helper()
-	ref, _ := filepath.Abs(randRef)
+	return readCghtsWith(t, randRef, path)
+}
+
+func readCghtsWith(t *testing.T, refPath, path string) (*htsio.SamHeader, []*htsio.SamRecord) {
+	t.Helper()
+	ref, _ := filepath.Abs(refPath)
 	rd, err := htsio.NewSamReader(path, htsio.NewSamReaderOpts().RefPath(ref))
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +351,6 @@ func readCghts(t *testing.T, path string) (*htsio.SamHeader, []*htsio.SamRecord)
 
 func sameLines(t *testing.T, what string, got, want []string) {
 	t.Helper()
-	got, want = floatsByValue(got), floatsByValue(want)
 	if len(got) != len(want) {
 		t.Fatalf("%s: %d records, samtools %d", what, len(got), len(want))
 	}
@@ -490,11 +499,18 @@ func cramWriter(ref string, v cram.Version) func(string, *htsio.SamHeader) (inte
 	Write(*htsio.SamRecord) error
 	Close() error
 }, error) {
+	return cramWriterRPS(ref, v, 97)
+}
+
+func cramWriterRPS(ref string, v cram.Version, rps int) func(string, *htsio.SamHeader) (interface {
+	Write(*htsio.SamRecord) error
+	Close() error
+}, error) {
 	return func(p string, h *htsio.SamHeader) (interface {
 		Write(*htsio.SamRecord) error
 		Close() error
 	}, error) {
-		return cram.NewWriter(p, h, cram.NewWriterOpts().SetVersion(v).Reference(ref).RecordsPerSlice(97))
+		return cram.NewWriter(p, h, cram.NewWriterOpts().SetVersion(v).Reference(ref).RecordsPerSlice(rps))
 	}
 }
 
@@ -555,41 +571,6 @@ func TestRandomQueryMatchesSamtools(t *testing.T) {
 			})
 		}
 	}
-}
-
-// floatsByValue rewrites float tags (f, and B:f arrays) at six significant
-// digits. samtools prints them so (%g); cghts prints the shortest text that
-// reads back as the stored float32, which is exact where samtools' is not.
-// The stored values agree, and that is what is compared. (A choice of
-// presentation, kept as it is.)
-func floatsByValue(lines []string) []string {
-	out := make([]string, len(lines))
-	for i, l := range lines {
-		f := strings.Split(l, "\t")
-		for j := 11; j < len(f); j++ {
-			switch {
-			case len(f[j]) > 5 && f[j][3:5] == "f:":
-				f[j] = f[j][:5] + canonFloat(f[j][5:])
-			case len(f[j]) > 7 && f[j][3:7] == "B:f,":
-				vals := strings.Split(f[j][7:], ",")
-				for k := range vals {
-					vals[k] = canonFloat(vals[k])
-				}
-				f[j] = f[j][:7] + strings.Join(vals, ",")
-			}
-		}
-		out[i] = strings.Join(f, "\t")
-	}
-	return out
-}
-
-func canonFloat(s string) string {
-	v, err := strconv.ParseFloat(s, 32)
-	if err != nil {
-		return s
-	}
-	// Six significant digits, as samtools prints them.
-	return strconv.FormatFloat(v, 'g', 6, 64)
 }
 
 // cramCanHold rewrites SAM lines to what CRAM can represent, on both sides

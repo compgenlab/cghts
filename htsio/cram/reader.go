@@ -560,6 +560,12 @@ func (cr *Reader) cramToSam(rec *cramRecord, ch *compressionHeader, refSeq []byt
 				continue
 			}
 			tagName := string(tk.id[:])
+			// cF:C is htslib's own marker (bit 1: don't regenerate MD; 2: NM)
+			// and its decoder removes it; it is not part of the record. cghts
+			// never regenerates MD/NM, so it only has to be dropped.
+			if tagName == "cF" && tk.typ == 'C' && len(raw) == 1 {
+				continue
+			}
 			samType, samValue := cramTagToSAM(tk, raw)
 			if _, dup := tags[tagName]; !dup {
 				tagOrder = append(tagOrder, tagName)

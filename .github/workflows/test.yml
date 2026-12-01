@@ -5,6 +5,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
 
 # Read-only: this only checks code.
 permissions:
@@ -59,17 +61,30 @@ jobs:
       #
       # Pull requests run -short: every test, the slow reference comparisons
       # cut down (fewer fixtures, reads and regions). Pushes to main -- every
-      # merge -- run them in full, plus the randomized comparisons'
-      # wider seed sweep (CGHTS_SEED_SWEEP).
+      # merge -- and tags run them in full, plus the randomized comparisons'
+      # wider seed sweep (CGHTS_SEED_SWEEP) and the real-data tests
+      # (CGHTS_REAL_DATA): 1000 Genomes reads, fetched from IGSR and EBI on
+      # first use (internal/kgdata), never kept in the repository, and cached
+      # here between runs. The cache key is the fixture's definition, so a
+      # new version of it is fetched afresh.
       - name: Run tests (pull request, -short)
         if: github.event_name == 'pull_request'
         env:
           CGHTS_REQUIRE_REFERENCE_TOOLS: "1"
         run: go test -short ./...
 
-      - name: Run tests (main, full)
+      - name: Cache the real-data fixture
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cghts-testdata
+          key: cghts-testdata-${{ hashFiles('internal/kgdata/kgdata.go') }}
+
+      - name: Run tests (main and tags, full)
         if: github.event_name != 'pull_request'
         env:
           CGHTS_REQUIRE_REFERENCE_TOOLS: "1"
           CGHTS_SEED_SWEEP: "1"
+          CGHTS_REAL_DATA: "1"
+          CGHTS_TESTDATA_DIR: ${{ runner.temp }}/cghts-testdata
         run: go test -timeout 30m ./...

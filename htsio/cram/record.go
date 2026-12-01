@@ -958,7 +958,7 @@ func cramTagToSAM(tk tagKey, raw []byte) (samType byte, samValue string) {
 	case 'f': // float32
 		if len(raw) >= 4 {
 			bits := uint32(raw[0]) | uint32(raw[1])<<8 | uint32(raw[2])<<16 | uint32(raw[3])<<24
-			return 'f', strconv.FormatFloat(float64(math.Float32frombits(bits)), 'g', -1, 32)
+			return 'f', htsio.FormatFloatTag(math.Float32frombits(bits))
 		}
 	case 'Z': // string: the BAM encoding ends in a NUL, which is not part of it
 		return 'Z', strings.TrimSuffix(string(raw), "\x00")
@@ -1004,7 +1004,7 @@ func bamArrayToSAM(raw []byte) (string, bool) {
 		case 'I':
 			b.WriteString(strconv.FormatUint(uint64(binary.LittleEndian.Uint32(v)), 10))
 		case 'f':
-			b.WriteString(strconv.FormatFloat(float64(math.Float32frombits(binary.LittleEndian.Uint32(v))), 'g', -1, 32))
+			b.WriteString(htsio.FormatFloatArrayElem(math.Float32frombits(binary.LittleEndian.Uint32(v))))
 		}
 	}
 	return b.String(), true
