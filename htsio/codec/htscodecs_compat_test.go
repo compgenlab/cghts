@@ -3,6 +3,7 @@ package codec
 import (
 	"bytes"
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -103,10 +104,7 @@ func TestTok3FirstNameDistanceZero(t *testing.T) {
 //
 // and skips otherwise. It found every bug the tests above pin.
 func TestEncodersAgreeWithHtscodecs(t *testing.T) {
-	bin := os.Getenv("HTSCODECS_DECODER")
-	if bin == "" {
-		t.Skip("HTSCODECS_DECODER not set; see the comment for how to build the decoder")
-	}
+	bin := reftool.Env(t, "HTSCODECS_DECODER", "an htscodecs decoder built from testdata/htscodecs/hdec.c")
 	decode := func(method string, in []byte) ([]byte, error) {
 		cmd := exec.Command(bin, method)
 		cmd.Stdin = bytes.NewReader(in)

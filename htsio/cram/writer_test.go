@@ -2,6 +2,7 @@ package cram
 
 import (
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"math"
 	"os"
 	"os/exec"
@@ -574,10 +575,7 @@ func TestEmbeddedRefRoundtrip(t *testing.T) {
 }
 
 func TestWriterSamtoolsReadable(t *testing.T) {
-	// Skip if samtools not available.
-	if _, err := exec.LookPath("samtools"); err != nil {
-		t.Skip("samtools not found")
-	}
+	reftool.Require(t, "samtools")
 
 	refFile := "testdata/ref.fa"
 
@@ -643,8 +641,7 @@ func TestWriterSamtoolsReadable(t *testing.T) {
 // checks as the test.
 func samtoolsAgrees(t *testing.T, cramFile, refFile string, header *htsio.SamHeader, records []*htsio.SamRecord) {
 	t.Helper()
-	if _, err := exec.LookPath("samtools"); err != nil {
-		t.Log("samtools not on PATH; CRAM not checked against samtools")
+	if _, ok := reftool.Find(t, "samtools"); !ok {
 		return
 	}
 	var b strings.Builder

@@ -3,6 +3,7 @@ package tabix
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"math"
 	"math/rand"
 	"os/exec"
@@ -178,8 +179,8 @@ func TestRecordCountsAgreeWithHtslib(t *testing.T) {
 			if fx.preset != "vcf" {
 				return
 			}
-			bcftools, err := exec.LookPath("bcftools")
-			if err != nil {
+			bcftools, ok := reftool.Find(t, "bcftools")
+			if !ok {
 				return
 			}
 			out, err := exec.Command(bcftools, "index", "-n", cg).CombinedOutput()

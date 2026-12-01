@@ -2,6 +2,7 @@ package htsio_test
 
 import (
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -23,9 +24,7 @@ import (
 
 func needSamtools(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath("samtools"); err != nil {
-		t.Skip("samtools not on PATH; it is the reference these tests compare against")
-	}
+	reftool.Require(t, "samtools")
 }
 
 func samtools(t *testing.T, args ...string) string {
@@ -189,7 +188,11 @@ func bigSortedBAM(t *testing.T, index string) (string, map[string]int) {
 	}
 	seq := strings.Repeat("ACGT", 25)
 	qual := strings.Repeat("I", 100)
-	for i := range 20000 {
+	nreads := 20000
+	if testing.Short() {
+		nreads = 4000 // pull requests; pushes to main run the full set
+	}
+	for i := range nreads {
 		c := names[r.IntN(len(names))]
 		cigar, span := "100M", 100
 		switch i % 50 {
@@ -302,7 +305,11 @@ func TestBamQueryMatchesSamtools(t *testing.T) {
 			for _, c := range names {
 				n := contigs[c]
 				regions = append(regions, region{c, 0, n}, region{c, 0, 1}, region{c, n - 50, n})
-				for range 120 {
+				nr := 120
+				if testing.Short() {
+					nr = 30
+				}
+				for range nr {
 					s := r.IntN(n)
 					w := 1 + r.IntN(20_000)
 					if r.IntN(4) == 0 {

@@ -3,6 +3,7 @@ package tabix
 import (
 	"bytes"
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -35,11 +36,7 @@ import (
 
 func htslibTabix(t *testing.T) string {
 	t.Helper()
-	p, err := exec.LookPath("tabix")
-	if err != nil {
-		t.Skip("htslib tabix not on PATH")
-	}
-	return p
+	return reftool.Require(t, "tabix")
 }
 
 type contig struct {
@@ -210,7 +207,11 @@ func fixtureRegions(rng *rand.Rand, fx tabixFixture) []region {
 			region{c.name, 0, 1},
 			region{c.name, c.length - 10, c.length + 1_000_000},
 			region{c.name, c.length + 1000, c.length + 2000})
-		for i := 0; i < 150; i++ {
+		n := 150
+		if testing.Short() {
+			n = 40
+		}
+		for i := 0; i < n; i++ {
 			start := rng.Intn(c.length)
 			width := 1 + rng.Intn(16000)
 			if i%3 == 0 {
@@ -266,7 +267,19 @@ func cghtsQuery(t *testing.T, rd *Reader, r region) []string {
 
 func TestTabixAgreesWithHtslib(t *testing.T) {
 	bin := htslibTabix(t)
-	for _, fx := range tabixFixtures() {
+	fixtures := tabixFixtures()
+	if testing.Short() {
+		// Pull requests run -short: one fixture of each preset, the plain
+		// layout. Pushes to main run every layout.
+		var some []tabixFixture
+		for _, fx := range fixtures {
+			if fx.layout == "plain" {
+				some = append(some, fx)
+			}
+		}
+		fixtures = some
+	}
+	for _, fx := range fixtures {
 		t.Run(fx.name, func(t *testing.T) {
 			dir := t.TempDir()
 			hts := filepath.Join(dir, "hts.gz")
@@ -376,7 +389,7 @@ func TestALineEndingAtAFullBlockIsFound(t *testing.T) {
 			t.Errorf("record %d (around the block boundary): got %q", i, got)
 		}
 	}
-	if bin, err := exec.LookPath("tabix"); err == nil {
+	if bin, ok := reftool.Find(t, "tabix"); ok {
 		for _, i := range []int{1023, 1024, 1025} {
 			got := tabixCLI(t, bin, path, region{strings.Fields(lines[i])[0], i * 100, i*100 + 1})
 			if len(got) != 1 || got[0] != lines[i] {
@@ -396,9 +409,8 @@ func TestALineEndingAtAFullBlockIsFound(t *testing.T) {
 // still run.
 func agreeWithHtslib(t *testing.T, path string, tabixArgs []string, regions ...region) {
 	t.Helper()
-	bin, err := exec.LookPath("tabix")
-	if err != nil {
-		t.Log("htslib tabix not on PATH; not checked against htslib")
+	bin, ok := reftool.Find(t, "tabix")
+	if !ok {
 		return
 	}
 	data, err := os.ReadFile(path)
@@ -442,9 +454,8 @@ func agreeWithHtslib(t *testing.T, path string, tabixArgs []string, regions ...r
 // htslibRefuses checks that htslib's tabix also refuses to index path.
 func htslibRefuses(t *testing.T, path string, tabixArgs ...string) {
 	t.Helper()
-	bin, err := exec.LookPath("tabix")
-	if err != nil {
-		t.Log("htslib tabix not on PATH; not checked against htslib")
+	bin, ok := reftool.Find(t, "tabix")
+	if !ok {
 		return
 	}
 	data, err := os.ReadFile(path)

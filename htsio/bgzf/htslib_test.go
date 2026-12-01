@@ -3,6 +3,7 @@ package bgzf
 import (
 	"bytes"
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -21,11 +22,7 @@ import (
 
 func needBgzip(t *testing.T) string {
 	t.Helper()
-	p, err := exec.LookPath("bgzip")
-	if err != nil {
-		t.Skip("htslib bgzip not on PATH; it is the reference these tests compare against")
-	}
-	return p
+	return reftool.Require(t, "bgzip")
 }
 
 func run(t *testing.T, name string, args ...string) []byte {

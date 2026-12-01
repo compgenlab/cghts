@@ -3,6 +3,7 @@ package bam
 import (
 	"context"
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,9 +45,7 @@ func writeSortedBAM(t *testing.T, dir string) string {
 	}
 	// cghts has no BAI writer, so the index comes from samtools. Without it
 	// there is nothing to query and the test skips rather than pretending.
-	if _, err := exec.LookPath("samtools"); err != nil {
-		t.Skip("samtools not available to build the .bai fixture")
-	}
+	reftool.Require(t, "samtools")
 	if out, err := exec.Command("samtools", "index", path).CombinedOutput(); err != nil {
 		t.Skipf("samtools index failed: %v: %s", err, out)
 	}

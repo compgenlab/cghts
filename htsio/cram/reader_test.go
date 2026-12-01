@@ -2,6 +2,7 @@ package cram
 
 import (
 	"fmt"
+	"github.com/compgenlab/cghts/internal/reftool"
 	"os/exec"
 	"strings"
 	"testing"
@@ -493,7 +494,5 @@ func TestReadCRAMHeader(t *testing.T) {
 // which is not a failure of the reader. CI installs samtools.
 func needSamtools(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath("samtools"); err != nil {
-		t.Skip("samtools not on PATH; it is the reference this test compares against")
-	}
+	reftool.Require(t, "samtools")
 }
