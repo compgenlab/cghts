@@ -252,12 +252,11 @@ pass**: the Parquet side prunes row groups by the union of the selectors, so a
 - Stores keep the source's own contig spelling; compare through
   `CanonKey`/`SameChrom` so `chr17`, `17` and `NC_000017.11` all resolve
 
-The `gtset` command (`gtset convert`, `gtset query`, ...), from
-[gtset](https://github.com/compgenlab/gtset), is the CLI over this package; see
-[`docs/convert.md`](https://github.com/compgenlab/gtset/blob/main/docs/convert.md)
-for the format walk-through and measurements. gtset calls the top level of a
-store a *gtset*; this package keeps the name `gtstore`, as do its on-disk names
-(`gtstore.json.gz`, `gtstore.*` metadata keys).
+The `gtstore` command (`gtstore convert`, `gtstore query`, ...), from
+[gtstore](https://github.com/compgenlab/gtstore), is the CLI over this package; see
+[`docs/convert.md`](https://github.com/compgenlab/gtstore/blob/main/docs/convert.md)
+for the format walk-through and measurements. The on-disk names are gtstore's
+too: the archive marker `gtstore.json.gz` and the `gtstore.*` metadata keys.
 
 ### iosource — pluggable random-access I/O
 

@@ -55,22 +55,23 @@ import (
 
 // StoreManifestFile is the marker that makes a directory an archive.
 //
-// It is named for the CLI that writes it (gtset), and was gtstore.json.gz
-// until that rename. Only the file name changed -- its contents and
-// StoreManifestVersion did not -- so the old name is still read; see
-// PreviousStoreManifestFile.
-const StoreManifestFile = "gtset.json.gz"
+// For a while it was gtset.json.gz, named for the CLI while that was called
+// gtset; the project is gtstore again, and so is the marker. Only the file
+// name changed -- its contents and StoreManifestVersion did not -- so an
+// archive bound in that time still opens; see PreviousStoreManifestFile.
+const StoreManifestFile = "gtstore.json.gz"
 
-// PreviousStoreManifestFile is the archive marker's name before the gtset
-// rename. It is read when StoreManifestFile is absent and never written, and
-// WriteStoreManifest removes it once the current marker is in place, so an
-// archive is moved to the new name by the next bind or attach and no store has
-// to be converted again for a file name. When both exist the current one wins.
-const PreviousStoreManifestFile = "gtstore.json.gz"
+// PreviousStoreManifestFile is the archive marker's name while the CLI was
+// called gtset. It is read when StoreManifestFile is absent and never written,
+// and WriteStoreManifest removes it once the current marker is in place, so an
+// archive is moved back to gtstore.json.gz by the next bind or attach and no
+// store has to be converted again for a file name. When both exist the current
+// one wins.
+const PreviousStoreManifestFile = "gtset.json.gz"
 
 // StoreManifestVersion is the format version this package writes.
 //
-// 2 is the gtstore rename: the marker became gtstore.json.gz (since renamed
+// 2 is the gtstore rename: the marker became gtstore.json.gz (for a while
 // gtset.json.gz, same contents, see PreviousStoreManifestFile) and the Parquet
 // metadata keys moved from cgkit.* to gtstore.*. Nothing older is read; a
 // store from before it is reconverted (see LegacyStoreMarker).
@@ -82,7 +83,7 @@ const StoreManifestVersion = 2
 const LegacyStoreMarker = "varstore.json.gz"
 
 // ErrLegacyStore reports data written before the gtstore rename.
-var ErrLegacyStore = errors.New("written before the varstore -> gtstore rename; reconvert it with gtset")
+var ErrLegacyStore = errors.New("written before the varstore -> gtstore rename; reconvert it with gtstore")
 
 // checkLegacyStore returns ErrLegacyStore when base holds the pre-rename
 // archive marker and not the current one.
@@ -439,8 +440,8 @@ func readStoreManifest(ctx context.Context, base string) (*StoreManifest, error)
 	locator := StoreManifestPath(base)
 	src, err := iosource.Open(ctx, locator)
 	if err != nil {
-		// An archive bound before the gtset rename carries the same manifest
-		// under its former name. Only tried when the current one is absent, so
+		// An archive bound while the CLI was called gtset carries the same
+		// manifest as gtset.json.gz. Only tried when the current one is absent, so
 		// a current archive costs no extra request.
 		prev := joinStore(base, PreviousStoreManifestFile)
 		psrc, perr := iosource.Open(ctx, prev)
