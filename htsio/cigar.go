@@ -231,3 +231,66 @@ func ValidateCigarSeq(cigar, seq string) error {
 	}
 	return nil
 }
+
+// RefInterval is a 0-based half-open reference interval.
+type RefInterval struct{ Start, End int }
+
+// AlignedBlocks returns the reference intervals the record's bases align to:
+// M, = and X. A deletion or an intron skip ends a block; insertions and clips
+// cover no reference. Adjacent ops join (5M5= is one block). nil for an
+// unmapped record or an unparsable CIGAR.
+func (r *SamRecord) AlignedBlocks() []RefInterval {
+	blocks, _ := r.refLayout()
+	return blocks
+}
+
+// SplicedSegments returns the record's reference spans between intron skips
+// (N): each segment runs through M, =, X and D, so a deletion stays inside
+// its segment while a skip separates two. Together the segments cover
+// [AlignStart, AlignEnd) less the skipped introns. nil for an unmapped record
+// or an unparsable CIGAR.
+//
+// This is the view a spliced read gives of the transcript it came from:
+// gtf.TranscriptStructure.Fits takes it.
+func (r *SamRecord) SplicedSegments() []RefInterval {
+	_, segs := r.refLayout()
+	return segs
+}
+
+func (r *SamRecord) refLayout() (blocks, segments []RefInterval) {
+	if r.IsUnmapped() {
+		return nil, nil
+	}
+	ops, err := ParseCigar(r.Cigar)
+	if err != nil {
+		return nil, nil
+	}
+	pos := r.AlignStart()
+	segStart := -1
+	for _, op := range ops {
+		switch op.Op {
+		case 'M', '=', 'X', 'D':
+			if op.Op != 'D' {
+				if n := len(blocks); n > 0 && blocks[n-1].End == pos {
+					blocks[n-1].End += op.Len
+				} else {
+					blocks = append(blocks, RefInterval{pos, pos + op.Len})
+				}
+			}
+			if segStart < 0 {
+				segStart = pos
+			}
+			pos += op.Len
+		case 'N':
+			if segStart >= 0 {
+				segments = append(segments, RefInterval{segStart, pos})
+				segStart = -1
+			}
+			pos += op.Len
+		}
+	}
+	if segStart >= 0 {
+		segments = append(segments, RefInterval{segStart, pos})
+	}
+	return blocks, segments
+}

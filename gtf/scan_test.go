@@ -116,3 +116,74 @@ func TestTrimGeneIDVersionIsIdempotent(t *testing.T) {
 		}
 	}
 }
+
+// The exon rows ScanFeatures reports are the model's exons, transcript by
+// transcript, with the --gtf-tag filter applied the same way: a consumer that
+// builds its own structure from the rows answers as the model would.
+func TestScanFeaturesMatchesTheModel(t *testing.T) {
+	for _, tags := range [][]string{nil, {"basic"}} {
+		src := loadTestGTF(t, tags...)
+		type key struct{ gene, tx string }
+		model := map[key][][2]int{}
+		for _, g := range src.Genes() {
+			for _, tx := range g.SortedTranscripts() {
+				for _, e := range tx.Exons {
+					k := key{g.GeneID, tx.ID}
+					model[k] = append(model[k], [2]int{e.Start, e.End})
+				}
+			}
+		}
+		scanned := map[key][][2]int{}
+		if err := ScanFeatures(strings.NewReader(testGTF), tags, func(f Feature) error {
+			if f.Type == "exon" {
+				k := key{f.GeneID, f.TranscriptID}
+				scanned[k] = append(scanned[k], [2]int{f.Start, f.End})
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(scanned) != len(model) {
+			t.Errorf("tags %v: %d transcripts scanned, model has %d", tags, len(scanned), len(model))
+		}
+		for k, want := range model {
+			got := scanned[k]
+			if len(got) != len(want) {
+				t.Errorf("tags %v: %v: exons %v, model %v", tags, k, got, want)
+				continue
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("tags %v: %v: exons %v, model %v", tags, k, got, want)
+					break
+				}
+			}
+		}
+	}
+}
+
+func TestScanFeaturesReadsIdentityColumns(t *testing.T) {
+	const in = "chr1\tRefSeq\texon\t11\t20\t.\t-\t.\tgene_id \"G\"; gene \"SYM\"; transcript_id \"T\"; transcript_name \"SYM-201\"; transcript_biotype \"mRNA\"; gene_biotype \"protein_coding\";\n" +
+		"chr1\tRefSeq\texon\t30\t40\t.\t-\t.\ttranscript_id \"orphan\";\n"
+	var got []Feature
+	if err := ScanFeatures(strings.NewReader(in), nil, func(f Feature) error {
+		got = append(got, f)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := Feature{Ref: "chr1", Type: "exon", Start: 10, End: 20, Strand: "-",
+		GeneID: "G", GeneName: "SYM", GeneType: "protein_coding",
+		TranscriptID: "T", TranscriptName: "SYM-201", TranscriptType: "mRNA"}
+	if len(got) != 1 || got[0] != want {
+		t.Errorf("got %+v\nwant %+v (a row without gene_id is skipped)", got, want)
+	}
+}
+
+func TestScanFeaturesRefusesABadCoordinate(t *testing.T) {
+	err := ScanFeatures(strings.NewReader("chr1\tx\texon\tten\t20\t.\t+\t.\tgene_id \"G\";\n"), nil,
+		func(Feature) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "line 1") {
+		t.Errorf("err = %v, want a line-numbered error", err)
+	}
+}

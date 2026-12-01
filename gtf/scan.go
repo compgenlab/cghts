@@ -2,8 +2,12 @@ package gtf
 
 import (
 	"bufio"
+	"fmt"
 	"io"
+	"strconv"
 	"strings"
+
+	"github.com/compgenlab/cghts/bed"
 )
 
 // GeneRef is a gene's identity without its structure: the pair a membership
@@ -95,4 +99,91 @@ func TrimGeneIDVersion(id string) string {
 		}
 	}
 	return id
+}
+
+// Feature is one row of a GTF with the identity columns a per-row consumer
+// needs: where it lies and which gene and transcript it belongs to.
+// Coordinates are 0-based half-open, as in the model. GeneName falls back to
+// RefSeq's "gene" key, as the model's does.
+type Feature struct {
+	Ref    string
+	Type   string // column 3: exon, CDS, gene, transcript, ...
+	Start  int
+	End    int
+	Strand bed.Strand
+
+	GeneID         string
+	GeneName       string
+	GeneType       string // gene_type or gene_biotype
+	GeneStatus     string
+	TranscriptID   string
+	TranscriptName string
+	TranscriptType string // transcript_type or transcript_biotype
+}
+
+// ScanFeatures streams a GTF row by row, calling visit for every feature row
+// that carries a gene_id, in file order. Stops and returns visit's error.
+//
+// It is to the model what ScanGenes is to gene names: what a caller wants when
+// it would otherwise build an AnnotationSource only to walk every exon of it
+// once. The model keeps every row's attributes (and their source lines) to
+// answer positional queries -- gigabytes for GENCODE -- where a row here is a
+// handful of strings, and holding only the rows a caller keeps is its choice.
+//
+// requiredTags is the model's --gtf-tag filter: a row lacking any of the
+// listed `tag` values is skipped. Nothing is aggregated across rows, so a
+// gene-level attribute that only some rows carry (RefSeq puts gene_biotype on
+// the gene row alone) is reported as the rows carry it; the caller backfills,
+// as the model does.
+func ScanFeatures(r io.Reader, requiredTags []string, visit func(Feature) error) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := sc.Text()
+		if len(line) == 0 || line[0] == '#' {
+			continue
+		}
+		cols := strings.Split(line, "\t")
+		if len(cols) < 9 {
+			continue
+		}
+		start, err := strconv.Atoi(cols[3])
+		if err != nil {
+			return fmt.Errorf("line %d: bad start %q", lineNo, cols[3])
+		}
+		end, err := strconv.Atoi(cols[4])
+		if err != nil {
+			return fmt.Errorf("line %d: bad end %q", lineNo, cols[4])
+		}
+		a := parseAttributes(cols[8])
+		if a.geneID == "" {
+			continue
+		}
+		if len(requiredTags) > 0 && !hasAllTags(a.tags, requiredTags) {
+			continue
+		}
+		f := Feature{
+			Ref: cols[0], Type: cols[2], Start: start - 1, End: end,
+			Strand: bed.ParseStrand(cols[6]),
+			GeneID: a.geneID, GeneName: a.geneName, GeneType: a.bioType, GeneStatus: a.status,
+			TranscriptID: a.transcriptID,
+		}
+		if f.GeneName == "" {
+			f.GeneName = a.gene
+		}
+		for _, kv := range a.attrs {
+			switch kv[0] {
+			case "transcript_name":
+				f.TranscriptName = kv[1]
+			case "transcript_type", "transcript_biotype":
+				f.TranscriptType = kv[1]
+			}
+		}
+		if err := visit(f); err != nil {
+			return err
+		}
+	}
+	return sc.Err()
 }

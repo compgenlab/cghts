@@ -1,6 +1,7 @@
 package htsio
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -272,5 +273,35 @@ func TestValidateCigarSeq(t *testing.T) {
 		if (err != nil) != c.wantErr {
 			t.Errorf("ValidateCigarSeq(%q, %q) err = %v, wantErr = %v", c.cigar, c.seq, err, c.wantErr)
 		}
+	}
+}
+
+func TestAlignedBlocksAndSplicedSegments(t *testing.T) {
+	for _, tc := range []struct {
+		cigar        string
+		blocks, segs []RefInterval
+	}{
+		{"10M", []RefInterval{{99, 109}}, []RefInterval{{99, 109}}},
+		{"3S5M2I5M", []RefInterval{{99, 109}}, []RefInterval{{99, 109}}},
+		{"5M2D5M", []RefInterval{{99, 104}, {106, 111}}, []RefInterval{{99, 111}}},
+		{"5M100N5M", []RefInterval{{99, 104}, {204, 209}}, []RefInterval{{99, 104}, {204, 209}}},
+		{"5=1X4=", []RefInterval{{99, 109}}, []RefInterval{{99, 109}}},
+		{"4M1D1M50N5M5S", []RefInterval{{99, 103}, {104, 105}, {155, 160}}, []RefInterval{{99, 105}, {155, 160}}},
+	} {
+		rec := &SamRecord{Pos: 100, Cigar: tc.cigar, RefName: "chr1"}
+		if got := rec.AlignedBlocks(); !slices.Equal(got, tc.blocks) {
+			t.Errorf("%s: blocks %v, want %v", tc.cigar, got, tc.blocks)
+		}
+		segs := rec.SplicedSegments()
+		if !slices.Equal(segs, tc.segs) {
+			t.Errorf("%s: segments %v, want %v", tc.cigar, segs, tc.segs)
+		}
+		// The segments span exactly the alignment, as htslib's bam_endpos ends it.
+		if segs[0].Start != rec.AlignStart() || segs[len(segs)-1].End != rec.AlignEnd() {
+			t.Errorf("%s: segments %v do not span [%d,%d)", tc.cigar, segs, rec.AlignStart(), rec.AlignEnd())
+		}
+	}
+	if (&SamRecord{Flag: 4, Pos: 100, Cigar: "10M"}).AlignedBlocks() != nil {
+		t.Error("an unmapped record has aligned blocks")
 	}
 }
