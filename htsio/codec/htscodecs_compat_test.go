@@ -40,6 +40,28 @@ func TestArithPackRLEOrder1FromHtslib(t *testing.T) {
 	}
 }
 
+// An htslib-written block: rANS Nx16, RLE, 32-way interleaving. The RLE
+// meta is coded at the block's own width; decoding it 4-way gave the right
+// length but the wrong run lengths, and samtools' default CRAM 3.1 failed to
+// read once a slice was large enough for htslib to choose this.
+func TestNx16RLEX32FromHtslib(t *testing.T) {
+	in, err := os.ReadFile("testdata/htscodecs/nx16_rle_x32.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile("testdata/htscodecs/nx16_rle_x32.out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in[0] != ransOrderRLE|ransOrderX32 {
+		t.Fatalf("fixture flags %02x, want RLE|X32", in[0])
+	}
+	got, err := DecodeRansNx16(in)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Errorf("decoded %d bytes (%v), htscodecs %d", len(got), err, len(want))
+	}
+}
+
 // One distinct symbol packs to nothing, and htscodecs will not rANS-decode
 // zero bytes: the empty payload must be flagged CAT, as htslib writes it.
 func TestNx16SingleSymbolPackIsCat(t *testing.T) {

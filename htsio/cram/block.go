@@ -107,8 +107,19 @@ func readBlock(r io.Reader, majorVersion byte) (*block, error) {
 
 	// Decompress.
 	data, err := decompressBlock(method, compData, rawSize)
+	if DebugBlock != nil && err == nil && len(data) != int(rawSize) { // TEMP
+		DebugBlock(method, compData)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("decompressing block (method=%d): %w", method, err)
+	}
+	// The header says how long the block is; a codec that decodes to another
+	// length has misread it, and the slice would fail later and further from
+	// the cause (a data series running dry mid-record). htslib checks this too.
+	if len(data) != int(rawSize) {
+		name := methodNames[method]
+		return nil, fmt.Errorf("block %d (%s, content type %d) decoded to %d bytes; its header says %d",
+			contentID, name, contentType, len(data), rawSize)
 	}
 
 	return &block{
@@ -181,3 +192,5 @@ func decompressLzma(data []byte) ([]byte, error) {
 	}
 	return io.ReadAll(r)
 }
+
+var DebugBlock func(byte, []byte) // TEMP

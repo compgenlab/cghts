@@ -148,7 +148,16 @@ func decodeRansNx16WithSize(data []byte, expectedSize uint32) ([]byte, error) {
 			if off > len(data) || uint32(len(data)-off) < cMetaSize {
 				return nil, fmt.Errorf("rans_nx16: truncated rle cmeta")
 			}
-			meta, err := decodeRansNx16Order0(data[off:off+int(cMetaSize)], uMetaSize, 4)
+			// The meta is coded with the block's own interleaving: 32-way
+			// when X32 is set (htscodecs' rans_dec_func(do_simd, 0)). Decoded
+			// 4-way it came out the right length with the wrong run lengths,
+			// so a samtools CRAM 3.1 slice lost bytes and a data series ran
+			// dry mid-record.
+			metaNx := 4
+			if flags&ransOrderX32 != 0 {
+				metaNx = 32
+			}
+			meta, err := decodeRansNx16Order0(data[off:off+int(cMetaSize)], uMetaSize, metaNx)
 			if err != nil {
 				return nil, fmt.Errorf("rans_nx16: decompressing rle meta: %w", err)
 			}
