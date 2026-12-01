@@ -16,8 +16,11 @@ import (
 )
 
 // samtoolsViewSHA1 returns the SHA1 of `samtools view <file>` output (records only).
+// Without samtools on PATH the calling test skips: samtools is the reference,
+// so there is nothing to compare against, and that is not a failure.
 func samtoolsViewSHA1(t *testing.T, filename string) string {
 	t.Helper()
+	needSamtools(t)
 	cmd := exec.Command("samtools", "view", filename)
 	out, err := cmd.Output()
 	if err != nil {

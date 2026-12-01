@@ -385,3 +385,77 @@ func TestALineEndingAtAFullBlockIsFound(t *testing.T) {
 		}
 	}
 }
+
+// agreeWithHtslib checks a file that cghts indexed against htslib, the way
+// TestTabixAgreesWithHtslib checks its fixtures: htslib's tabix indexes a copy
+// itself (tabixArgs, e.g. "-p", "bed"), and every region -- plus each whole
+// contig -- must return the same records four ways: htslib on its own index
+// (the reference), htslib on the cghts index, cghts on the htslib index, and
+// cghts on its own. For the hand-built edge cases the other tests construct.
+// Without tabix on PATH it logs and returns, so the caller's own assertions
+// still run.
+func agreeWithHtslib(t *testing.T, path string, tabixArgs []string, regions ...region) {
+	t.Helper()
+	bin, err := exec.LookPath("tabix")
+	if err != nil {
+		t.Log("htslib tabix not on PATH; not checked against htslib")
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hts := filepath.Join(t.TempDir(), filepath.Base(path))
+	if err := os.WriteFile(hts, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(bin, append(tabixArgs, hts)...).CombinedOutput(); err != nil {
+		t.Fatalf("tabix %v: %v\n%s", tabixArgs, err, out)
+	}
+	onHts, err := NewReader(hts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer onHts.Close()
+	onCg, err := NewReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer onCg.Close()
+	for _, name := range onCg.RefNames() {
+		regions = append(regions, region{name, 0, -1})
+	}
+	for _, r := range regions {
+		want := tabixCLI(t, bin, hts, r)
+		for what, got := range map[string][]string{
+			"htslib on the cghts index": tabixCLI(t, bin, path, r),
+			"cghts on the htslib index": cghtsQuery(t, onHts, r),
+			"cghts on its own index":    cghtsQuery(t, onCg, r),
+		} {
+			if strings.Join(got, "\n") != strings.Join(want, "\n") {
+				t.Errorf("%s %s:\n got %q\nwant %q (htslib on its own index)", what, r, got, want)
+			}
+		}
+	}
+}
+
+// htslibRefuses checks that htslib's tabix also refuses to index path.
+func htslibRefuses(t *testing.T, path string, tabixArgs ...string) {
+	t.Helper()
+	bin, err := exec.LookPath("tabix")
+	if err != nil {
+		t.Log("htslib tabix not on PATH; not checked against htslib")
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hts := filepath.Join(t.TempDir(), filepath.Base(path))
+	if err := os.WriteFile(hts, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(bin, append(tabixArgs, hts)...).CombinedOutput(); err == nil {
+		t.Errorf("htslib tabix %v indexed a file cghts refused:\n%s", tabixArgs, out)
+	}
+}

@@ -62,6 +62,14 @@ func TestQueryFindsSpanningRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
+	// htslib agrees on every span it reads. Not compared: the region inside
+	// the FORMAT/LEN block (8000-8100). cghts takes a reference block's extent
+	// from FORMAT/LEN (internal/vcfspan) and htslib 1.19 does not, so there
+	// htslib is not a reference; the case below pins cghts's answer.
+	agreeWithHtslib(t, path, []string{"-p", "vcf"},
+		region{"chr1", 1400, 1600}, region{"chr1", 3100, 3150},
+		region{"chr1", 19999, 20100}, region{"chr1", 150000, 150100}, region{"chr1", 500000, 500100},
+		region{"chr1", 1999, 2000}, region{"chr1", 2000, 2001}, region{"chr1", 3198, 3199}, region{"chr1", 3199, 3200})
 
 	// 0-based half-open query windows, each landing strictly inside a record and
 	// well past its first base.
