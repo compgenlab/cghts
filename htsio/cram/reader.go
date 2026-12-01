@@ -345,7 +345,7 @@ func (cr *Reader) iterCraiEntries(entries []craiEntry, seqID, start, end int) it
 						continue
 					}
 					recStart := int(rec.alignPos) - 1 // convert 1-based to 0-based
-					recEnd := recStart + int(rec.readLen)
+					recEnd := recordRefEnd(rec)
 					if recStart >= end || recEnd <= start {
 						continue
 					}
@@ -524,7 +524,10 @@ func (cr *Reader) cramToSam(rec *cramRecord, ch *compressionHeader, refSeq []byt
 
 	// Mate reference name
 	mateRefName := "*"
-	if rec.cramFlags&0x2 != 0 { // detached
+	// Detached records carry the mate's reference; linked ones -- every
+	// record in an in-slice chain, the last included, which has no CF 0x4 of
+	// its own -- have it filled in by resolveAttachedMates.
+	if rec.cramFlags&0x2 != 0 || rec.mateLinked {
 		if rec.mateRefID >= 0 && int(rec.mateRefID) < len(cr.refs) {
 			mateRefName = cr.refs[rec.mateRefID].name
 		}
@@ -542,16 +545,10 @@ func (cr *Reader) cramToSam(rec *cramRecord, ch *compressionHeader, refSeq []byt
 	// Quality
 	qual := reconstructQual(rec)
 
-	// Read group tag
+	// Tags, in the order the tag dictionary lists them, then RG -- where
+	// htslib puts it on decode, since RG travels in its own data series.
 	tags := make(map[string]htsio.SamTag)
-
-	// Add read group
-	if rec.readGroup >= 0 {
-		rgs := cr.hdr.ReadGroups()
-		if int(rec.readGroup) < len(rgs) {
-			tags["RG"] = htsio.SamTag{Type: 'Z', Value: rgs[rec.readGroup]}
-		}
-	}
+	var tagOrder []string
 
 	// Add other tags from CRAM tag values
 	if int(rec.tagDictIdx) < len(ch.tagDictionary) {
@@ -564,13 +561,37 @@ func (cr *Reader) cramToSam(rec *cramRecord, ch *compressionHeader, refSeq []byt
 			}
 			tagName := string(tk.id[:])
 			samType, samValue := cramTagToSAM(tk, raw)
+			if _, dup := tags[tagName]; !dup {
+				tagOrder = append(tagOrder, tagName)
+			}
 			tags[tagName] = htsio.SamTag{Type: samType, Value: samValue}
+		}
+	}
+	if rec.readGroup >= 0 {
+		rgs := cr.hdr.ReadGroups()
+		if int(rec.readGroup) < len(rgs) {
+			if _, dup := tags["RG"]; !dup {
+				tagOrder = append(tagOrder, "RG")
+			}
+			tags["RG"] = htsio.SamTag{Type: 'Z', Value: rgs[rec.readGroup]}
+		}
+	}
+
+	// A detached record keeps its mate's strand and mapping in MF (0x1 mate
+	// reverse, 0x2 mate unmapped), as htslib reads them, not only in BF.
+	flag := int(rec.bamFlags)
+	if rec.cramFlags&0x2 != 0 {
+		if rec.mateFlags&0x1 != 0 {
+			flag |= 0x20
+		}
+		if rec.mateFlags&0x2 != 0 {
+			flag |= 0x8
 		}
 	}
 
 	return &htsio.SamRecord{
 		ReadName:  rec.readName,
-		Flag:      int(rec.bamFlags),
+		Flag:      flag,
 		RefName:   refName,
 		Pos:       int(rec.alignPos),
 		MapQ:      int(rec.mapQ),
@@ -581,6 +602,7 @@ func (cr *Reader) cramToSam(rec *cramRecord, ch *compressionHeader, refSeq []byt
 		Seq:       seq,
 		Qual:      qual,
 		Tags:      tags,
+		TagOrder:  tagOrder,
 	}
 }
 
@@ -718,4 +740,22 @@ func NewReaderFromSource(src iosource.ByteSource, locator, refLocator string, op
 	cr.filename = ""
 	cr.source, cr.locator = src, locator
 	return cr, nil
+}
+
+// recordRefEnd is a record's 0-based, exclusive end on the reference: where
+// its alignment ends, not its start plus the read length, which a splice or
+// deletion makes too short (a 50M60000N50M read missed every query inside its
+// intron) and clips or insertions make too long. A record that covers no
+// reference -- unmapped beside its mate -- covers one base, as htslib's
+// bam_endpos says.
+func recordRefEnd(rec *cramRecord) int {
+	start := int(rec.alignPos) - 1
+	end := start
+	if rec.bamFlags&0x4 == 0 {
+		end = htsio.CigarAlignEnd(int(rec.alignPos), reconstructCigar(rec))
+	}
+	if end <= start {
+		end = start + 1
+	}
+	return end
 }

@@ -58,7 +58,7 @@ type Reader struct {
 	refMap  map[string]int // ref name → index
 	hdr     *htsio.SamHeader
 	opts    *htsio.SamReaderOpts
-	idx     *tabix.BinIndex     // BAI index, loaded lazily on first Query()
+	idx     chunkIndex          // BAI or CSI index, loaded lazily on first Query()
 	ir      *bgzf.IndexedReader // created lazily for Query()
 	err     error               // sticky error
 }
@@ -126,9 +126,49 @@ func (b *Reader) Close() error {
 	return nil
 }
 
+// chunkIndex is what Query needs from an index: BAI and CSI both answer it.
+type chunkIndex interface {
+	Query(refID int, start, end int) []tabix.Chunk
+}
+
+// loadIndex finds the BAM's index beside it -- ".bai", then ".csi", as
+// htslib looks -- through the same transport as the data. CSI is what
+// samtools index -c writes, and the only index for a reference longer than
+// 2^29 bases, which BAI cannot address.
+func (b *Reader) loadIndex() (chunkIndex, error) {
+	var firstErr error
+	for _, ext := range []string{".bai", ".csi"} {
+		var rc io.ReadCloser
+		var err error
+		if b.source != nil {
+			rc, err = iosource.Sibling(context.Background())(b.locator, ext)
+		} else {
+			rc, err = os.Open(b.filename + ext)
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		var idx chunkIndex
+		if ext == ".bai" {
+			idx, err = tabix.LoadBAIFrom(rc)
+		} else {
+			idx, err = tabix.LoadCSIFrom(rc)
+		}
+		rc.Close()
+		if err != nil {
+			return nil, fmt.Errorf("bam: loading %s index: %w", ext, err)
+		}
+		return idx, nil
+	}
+	return nil, fmt.Errorf("bam: no .bai or .csi index: %w", firstErr)
+}
+
 // Query returns an iterator over records overlapping the 0-based half-open
-// region [start, end) on the given reference. Requires a .bai index file
-// at filename.bai.
+// region [start, end) on the given reference. Requires an index beside the
+// file: filename.bai or filename.csi.
 func (b *Reader) Query(ref string, start, end int) (iter.Seq2[*htsio.SamRecord, error], error) {
 	if b.filename == "" && b.source == nil {
 		return nil, fmt.Errorf("bam: Query requires a file- or source-backed reader (a pure stream cannot seek)")
@@ -139,22 +179,11 @@ func (b *Reader) Query(ref string, start, end int) (iter.Seq2[*htsio.SamRecord, 
 		return nil, fmt.Errorf("bam: unknown reference %q", ref)
 	}
 
-	// Lazily load the BAI index, from wherever the data lives.
+	// Lazily load the index, from wherever the data lives.
 	if b.idx == nil {
-		var idx *tabix.BinIndex
-		var err error
-		if b.source != nil {
-			rc, ferr := iosource.Sibling(context.Background())(b.locator, ".bai")
-			if ferr != nil {
-				return nil, fmt.Errorf("bam: loading BAI index: %w", ferr)
-			}
-			idx, err = tabix.LoadBAIFrom(rc)
-			rc.Close()
-		} else {
-			idx, err = tabix.LoadBAI(b.filename + ".bai")
-		}
+		idx, err := b.loadIndex()
 		if err != nil {
-			return nil, fmt.Errorf("bam: loading BAI index: %w", err)
+			return nil, err
 		}
 		b.idx = idx
 	}
@@ -226,6 +255,14 @@ func (b *Reader) iterChunks(chunks []tabix.Chunk, refID, start, end int) iter.Se
 				// Record position (0-based).
 				recStart := rec.Pos - 1
 				recEnd := recStart + htsio.CigarRefLen(rec.Cigar)
+				if recEnd == recStart {
+					// No reference consumed -- an unmapped read placed beside
+					// its mate, or a CIGAR of only insertions and clips. htslib
+					// (bam_endpos) gives such a record one base, its position,
+					// so a region starting there includes it; zero width
+					// dropped it, and only when the region began on that base.
+					recEnd = recStart + 1
+				}
 
 				if recEnd <= start {
 					continue // before query region

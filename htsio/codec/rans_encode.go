@@ -61,17 +61,14 @@ func encodeRansOrder1(data []byte) []byte {
 		return []byte{1, 0, 0, 0, 0, 0, 0, 0, 0}
 	}
 
-	// Count context-dependent frequencies using per-stream contexts
-	// (matching the decoder's 4-way interleaving).
+	// Count context-dependent frequencies, with the contexts the decoder will
+	// use (see order1Context).
 	var freqs [256][256]uint32
 	var totals [256]uint32
-	var prevSym [4]byte
-	for i, b := range data {
-		si := i & 3
-		ctx := prevSym[si]
+	for p, b := range data {
+		ctx := order1Context(data, p)
 		freqs[ctx][b]++
 		totals[ctx]++
-		prevSym[si] = b
 	}
 
 	// Normalize each context's frequencies.
@@ -377,7 +374,25 @@ func ransEncode4x8(data []byte, syms []ransEncSymbol) []byte {
 	return result
 }
 
-// ransEncode4x8Order1 encodes data using 4 interleaved rANS states (order 1).
+// order1Context is the context the order-1 decoder has when it reaches byte
+// p: the byte before it in the same quarter, or 0 at the start of a quarter.
+// The remainder past 4*quarter continues the last quarter's context.
+func order1Context(data []byte, p int) byte {
+	isz4 := len(data) >> 2
+	if p == 0 || (p < 4*isz4 && p%isz4 == 0) {
+		return 0
+	}
+	return data[p-1]
+}
+
+// ransEncode4x8Order1 encodes data using 4 rANS states (order 1), in the
+// layout htslib's rans_compress_O1 writes and every CRAM 3.0 reader expects:
+// state j codes the j-th contiguous quarter of the data, and state 3 also
+// codes the remainder past 4*quarter. (Round-robin interleaving, byte i to
+// state i%4, is order 0's layout; using it here made files only cghts could
+// read back.) Symbols are coded in exactly the reverse of the order the
+// decoder reads them, so the renormalisation bytes, reversed at the end,
+// come out in the decoder's order.
 func ransEncode4x8Order1(data []byte, syms [][256]ransEncSymbol) []byte {
 	n := len(data)
 	if n == 0 {
@@ -388,41 +403,32 @@ func ransEncode4x8Order1(data []byte, syms [][256]ransEncSymbol) []byte {
 	for i := 0; i < 4; i++ {
 		state[i] = ransL
 	}
-
 	outBuf := make([]byte, 0, n)
 
-	// Track context per stream (previous symbol for each of the 4 interleaved streams).
-	var lastSym [4]byte
-
-	// Build context array for reverse traversal.
-	// Forward pass to determine contexts.
-	contexts := make([]byte, n)
-	var fwdCtx [4]byte
-	for i := 0; i < n; i++ {
-		si := i & 3
-		contexts[i] = fwdCtx[si]
-		fwdCtx[si] = data[i]
-	}
-	_ = lastSym
-
-	for i := n - 1; i >= 0; i-- {
-		si := i & 3
-		sym := data[i]
-		ctx := contexts[i]
+	encodeOne := func(si, p int) {
+		sym := data[p]
+		ctx := order1Context(data, p)
 		freq := syms[ctx][sym].freq
 		cumFreq := syms[ctx][sym].cumFreq
-
 		if freq == 0 {
-			continue
+			return
 		}
-
 		maxState := freq << (31 - ransTFShift)
 		for state[si] >= maxState {
 			outBuf = append(outBuf, byte(state[si]&0xff))
 			state[si] >>= 8
 		}
-
 		state[si] = ((state[si] / freq) << ransTFShift) + (state[si] % freq) + cumFreq
+	}
+
+	isz4 := n >> 2
+	for p := n - 1; p >= 4*isz4; p-- {
+		encodeOne(3, p)
+	}
+	for i := isz4 - 1; i >= 0; i-- {
+		for si := 3; si >= 0; si-- {
+			encodeOne(si, si*isz4+i)
+		}
 	}
 
 	var stateBytes [16]byte

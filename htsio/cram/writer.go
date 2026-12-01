@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -395,11 +397,13 @@ func (cw *Writer) samToCram(rec *htsio.SamRecord, multiRef bool) cramRecord {
 	isPaired := rec.Flag&0x1 != 0
 	if isPaired {
 		cr.cramFlags |= 0x2 // detached
-		if rec.Flag&0x8 != 0 {
-			cr.mateFlags |= 0x1 // mate unmapped
-		}
+		// MF, per the CRAM spec: 0x1 mate reverse, 0x2 mate unmapped. These
+		// were swapped, which htslib read as a reverse-strand mate.
 		if rec.Flag&0x20 != 0 {
-			cr.mateFlags |= 0x2 // mate reverse
+			cr.mateFlags |= 0x1 // mate reverse
+		}
+		if rec.Flag&0x8 != 0 {
+			cr.mateFlags |= 0x2 // mate unmapped
 		}
 		cr.mateRefID = -1
 		mateRefName := rec.RefNext
@@ -434,36 +438,30 @@ func (cw *Writer) samToCram(rec *htsio.SamRecord, multiRef bool) cramRecord {
 		cr.features = cw.buildFeatures(rec, &cr)
 	}
 
-	// Build tag values.
+	// Build tag values, in the record's tag order: the tag dictionary entry
+	// is that order, and a reader gives tags back in it. Tags missing from
+	// TagOrder follow, sorted by name so the result does not depend on map
+	// iteration. RG travels in its own data series.
 	cr.tagValues = make(map[int32][]byte)
-	for _, tagName := range rec.TagOrder {
-		if tagName == "RG" {
-			continue // handled separately
+	names := slices.Clone(rec.TagOrder)
+	var extra []string
+	for tagName := range rec.Tags {
+		if !slices.Contains(names, tagName) {
+			extra = append(extra, tagName)
 		}
-		tag := rec.Tags[tagName]
-		tk := tagKey{id: [2]byte{tagName[0], tagName[1]}}
-		tk.typ = samTypeToBAMType(tag.Type, tag.Value)
-		key := tagKeyToITF8(tk)
-		cr.tagValues[key] = samTagValueToBytes(tag)
 	}
-	// Also handle tags not in TagOrder but in Tags map.
-	for tagName, tag := range rec.Tags {
-		if tagName == "RG" {
-			continue
-		}
-		found := false
-		for _, n := range rec.TagOrder {
-			if n == tagName {
-				found = true
-				break
-			}
-		}
-		if found {
+	slices.Sort(extra)
+	for _, tagName := range append(names, extra...) {
+		tag, ok := rec.Tags[tagName]
+		if !ok || tagName == "RG" || len(tagName) != 2 {
 			continue
 		}
 		tk := tagKey{id: [2]byte{tagName[0], tagName[1]}}
 		tk.typ = samTypeToBAMType(tag.Type, tag.Value)
 		key := tagKeyToITF8(tk)
+		if _, dup := cr.tagValues[key]; !dup {
+			cr.tagOrder = append(cr.tagOrder, key)
+		}
 		cr.tagValues[key] = samTagValueToBytes(tag)
 	}
 
@@ -666,7 +664,7 @@ func (cw *Writer) buildTagDictionary(records []cramRecord) ([][]tagKey, map[stri
 // tagComboKey returns a string key for the tag combination of a record.
 func tagComboKey(rec cramRecord) string {
 	var sb strings.Builder
-	for key := range rec.tagValues {
+	for _, key := range rec.tagOrder {
 		fmt.Fprintf(&sb, "%06x,", key)
 	}
 	return sb.String()
@@ -675,7 +673,7 @@ func tagComboKey(rec cramRecord) string {
 // tagComboFromRecord returns the tag keys for a record.
 func tagComboFromRecord(rec cramRecord) []tagKey {
 	var keys []tagKey
-	for key := range rec.tagValues {
+	for _, key := range rec.tagOrder {
 		tk := tagKey{
 			id:  [2]byte{byte(key >> 16), byte(key >> 8)},
 			typ: byte(key),
@@ -1235,7 +1233,7 @@ func (cw *Writer) compressAndEncodeQualBlock(data []byte, readLengths []int) ([]
 	if cw.majorVersion() >= 3 && cw.opts.version.minor >= 1 && len(readLengths) > 0 {
 		fqzData := codec.EncodeFqzcomp(data, readLengths)
 		if fqzData != nil {
-			if candidate, err := cw.encodeBlock(blockContentExternalData, blockIDQS, blockMethodFqzcomp, fqzData); err == nil {
+			if candidate, err := cw.encodePrecompressedBlock(blockContentExternalData, blockIDQS, blockMethodFqzcomp, fqzData, len(data)); err == nil {
 				if len(candidate) < len(best) {
 					best = candidate
 				}
@@ -1258,7 +1256,7 @@ func (cw *Writer) compressAndEncodeNameBlock(data []byte, names []string) ([]byt
 	if cw.majorVersion() >= 3 && cw.opts.version.minor >= 1 && len(names) > 0 {
 		tokData := codec.EncodeNameTokenizer(names)
 		if tokData != nil {
-			if candidate, err := cw.encodeBlock(blockContentExternalData, blockIDRN, blockMethodNameTok, tokData); err == nil {
+			if candidate, err := cw.encodePrecompressedBlock(blockContentExternalData, blockIDRN, blockMethodNameTok, tokData, len(data)); err == nil {
 				if len(candidate) < len(best) {
 					best = candidate
 				}
@@ -1352,16 +1350,29 @@ func (cw *Writer) encodeBlock(contentType byte, contentID int32, method byte, da
 			method = blockMethodRaw
 			compData = data
 		}
-	case blockMethodFqzcomp:
-		// Data is already fqzcomp-encoded (by EncodeFqzcomp).
-		compData = data
-	case blockMethodNameTok:
-		// Data is already name-tokenizer-encoded (by EncodeNameTokenizer).
-		compData = data
+	case blockMethodFqzcomp, blockMethodNameTok:
+		// These arrive compressed, and the block header needs their
+		// uncompressed size, which only the caller knows.
+		return nil, fmt.Errorf("cram: method %d data must go through encodePrecompressedBlock", method)
 	default:
 		compData = data
 	}
+	return cw.writeBlock(contentType, contentID, method, compData, len(data)), nil
+}
 
+// encodePrecompressedBlock wraps data a codec has already compressed
+// (fqzcomp, the name tokenizer) in a block whose header gives rawSize, the
+// uncompressed length. It used to give the compressed length there: cghts's
+// reader takes the length from the codec's own header and never noticed,
+// but htslib checks the decoded length against the block header and refused
+// the slice, so no samtools could read a CRAM 3.1 slice that used either
+// codec.
+func (cw *Writer) encodePrecompressedBlock(contentType byte, contentID int32, method byte, compData []byte, rawSize int) ([]byte, error) {
+	return cw.writeBlock(contentType, contentID, method, compData, rawSize), nil
+}
+
+// writeBlock serializes a block: header, data, and for v3+ a CRC32.
+func (cw *Writer) writeBlock(contentType byte, contentID int32, method byte, compData []byte, rawSize int) []byte {
 	var buf bytes.Buffer
 
 	// For v3+, we need CRC32 of the block header + data (not including the CRC itself).
@@ -1383,7 +1394,7 @@ func (cw *Writer) encodeBlock(contentType byte, contentID int32, method byte, da
 	// Compressed size.
 	writeITF8(tw, int32(len(compData)))
 	// Raw size.
-	writeITF8(tw, int32(len(data)))
+	writeITF8(tw, int32(rawSize))
 	// Compressed data.
 	tw.Write(compData)
 
@@ -1395,7 +1406,7 @@ func (cw *Writer) encodeBlock(contentType byte, contentID int32, method byte, da
 		buf.Write(crcBuf[:])
 	}
 
-	return buf.Bytes(), nil
+	return buf.Bytes()
 }
 
 // writeContainer writes a complete container (header + blocks).
@@ -1550,10 +1561,65 @@ func samTagValueToBytes(tag htsio.SamTag) []byte {
 		binary.LittleEndian.PutUint32(buf[:], math.Float32bits(float32(f)))
 		return buf[:]
 	case 'Z', 'H':
-		return []byte(tag.Value)
+		// As in BAM: the string and its NUL terminator. Without the NUL,
+		// htslib read on into the next tag's bytes.
+		return append([]byte(tag.Value), 0)
 	case 'B':
+		// As in BAM: subtype, int32 count, the values -- not the SAM text.
+		if b, err := samArrayToBAM(tag.Value); err == nil {
+			return b
+		}
 		return []byte(tag.Value)
 	default:
 		return []byte(tag.Value)
 	}
+}
+
+// samArrayToBAM encodes a SAM B-array value ("s,-1,300") as BAM does:
+// subtype byte, little-endian int32 count, then each value at the subtype's
+// width.
+func samArrayToBAM(v string) ([]byte, error) {
+	parts := strings.Split(v, ",")
+	if len(parts[0]) != 1 {
+		return nil, fmt.Errorf("B array %q: bad subtype", v)
+	}
+	sub := parts[0][0]
+	vals := parts[1:]
+	out := []byte{sub}
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(vals)))
+	for _, p := range vals {
+		switch sub {
+		case 'f':
+			f, err := strconv.ParseFloat(p, 32)
+			if err != nil {
+				return nil, err
+			}
+			out = binary.LittleEndian.AppendUint32(out, math.Float32bits(float32(f)))
+		case 'c', 's', 'i':
+			n, err := strconv.ParseInt(p, 10, 32)
+			if err != nil {
+				return nil, err
+			}
+			out = appendInt(out, sub, uint32(int32(n)))
+		case 'C', 'S', 'I':
+			n, err := strconv.ParseUint(p, 10, 32)
+			if err != nil {
+				return nil, err
+			}
+			out = appendInt(out, sub, uint32(n))
+		default:
+			return nil, fmt.Errorf("B array %q: bad subtype", v)
+		}
+	}
+	return out, nil
+}
+
+func appendInt(out []byte, sub byte, v uint32) []byte {
+	switch sub {
+	case 'c', 'C':
+		return append(out, byte(v))
+	case 's', 'S':
+		return binary.LittleEndian.AppendUint16(out, uint16(v))
+	}
+	return binary.LittleEndian.AppendUint32(out, v)
 }

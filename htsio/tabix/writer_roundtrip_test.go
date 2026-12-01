@@ -63,6 +63,9 @@ func TestWriterLastRecordPerRefQueryable(t *testing.T) {
 	if got := queryLines(t, r, "chr1", 149, 150); len(got) != 1 || got[0] != "chr1\t145\t155\tenhB" {
 		t.Errorf("chr1:150 query = %v, want [enhB]", got)
 	}
+	agreeWithHtslib(t, path, []string{"-p", "bed"},
+		region{"chr2", 499, 500}, region{"chr2", 599, 600}, region{"chr2", 600, 601},
+		region{"chr1", 99, 100}, region{"chr1", 149, 150}, region{"chr1", 110, 145})
 }
 
 // TestWriterSingleRecordQueryable covers the simplest case: one record total.
@@ -84,6 +87,8 @@ func TestWriterSingleRecordQueryable(t *testing.T) {
 	if got := queryLines(t, r, "chr1", 1500, 1501); len(got) != 1 {
 		t.Errorf("single-record query = %v, want 1 row", got)
 	}
+	agreeWithHtslib(t, path, []string{"-p", "bed"},
+		region{"chr1", 1500, 1501}, region{"chr1", 999, 1000}, region{"chr1", 1000, 1001}, region{"chr1", 2000, 2001})
 }
 
 // TestWriterLinearIndexCoversFullSpan verifies that the linear index records
@@ -153,6 +158,13 @@ func TestWriterLinearIndexCoversFullSpan(t *testing.T) {
 	// The exon is at 0-based 17499999, window 17499999>>14 = 1068.
 	// Check windows between gene start+1 and exon-1 (1060..1067) — these
 	// have no small features starting in them.
+	// Queries anywhere inside the gene must find its row, as htslib does.
+	var inside []region
+	for s := 17_360_000; s < 17_558_000; s += 9_000 {
+		inside = append(inside, region{"chr22", s, s + 100})
+	}
+	agreeWithHtslib(t, path, []string{"-p", "gff"}, inside...)
+
 	exonWin := 17499999 >> 14 // 1068
 	for w := geneStartWin + 1; w < exonWin; w++ {
 		if w >= len(ref.linearIdx) {

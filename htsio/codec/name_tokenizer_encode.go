@@ -75,9 +75,17 @@ func EncodeNameTokenizer(names []string) []byte {
 			continue
 		}
 
-		// DIFF from previous (distance = 1 for simplicity).
+		// DIFF from the previous name: distance 1, except for the first name,
+		// which has none before it and must say 0 -- as htslib writes it. A 1
+		// there points before the start; cghts's decoder clamped it, but
+		// htslib's refuses the block, so no CRAM 3.1 slice whose names went
+		// through this codec could be read by samtools.
+		dist := uint32(1)
+		if i == 0 {
+			dist = 0
+		}
 		writeByte(0<<4, tokDiff)
-		writeUint32((0<<4)|tokDiff, 1)
+		writeUint32((0<<4)|tokDiff, dist)
 
 		// Tokens 1..N.
 		for ntok := 0; ntok < len(tokens); ntok++ {
@@ -229,8 +237,10 @@ func tokenizeName(name string) []nameToken {
 				// exactly, matching htscodecs' fallback behaviour. Otherwise
 				// the truncated value would silently corrupt the name.
 				tokens = append(tokens, nameToken{tokType: tokAlpha, strVal: s})
-			} else if len(s) > 1 && s[0] == '0' {
-				// Zero-padded.
+			} else if s[0] == '0' {
+				// Zero-padded -- including a bare "0". The plain digits type
+				// means [1-9][0-9]*, and htscodecs prints its value 0 as
+				// nothing at all, so "read.0" decoded in htslib as "read.".
 				tokens = append(tokens, nameToken{
 					tokType: tokDigits0,
 					intVal:  uint32(v),

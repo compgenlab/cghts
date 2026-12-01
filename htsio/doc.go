@@ -1,10 +1,11 @@
 // Package htsio provides native Go readers and writers for high-throughput
 // sequencing alignment files in the SAM, BAM, CRAM, and tabix formats.
 //
-// SAM (text) and BAM (BGZF-compressed binary) are read and written natively,
-// without any external dependencies. CRAM support is delegated to the samtools
-// executable, which must be available on the PATH; reading or writing CRAM
-// therefore requires a working samtools installation.
+// SAM (text), BAM (BGZF-compressed binary) and CRAM (package cram, versions
+// 2.1 to 3.1 with every 3.1 codec) are read and written natively, without
+// any external dependency. samtools is needed only by sam.SamtoolsReader,
+// which a caller must construct explicitly, and as the reference the tests
+// compare against.
 //
 // # Reading
 //

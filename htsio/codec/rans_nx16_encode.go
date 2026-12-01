@@ -86,6 +86,15 @@ func encodeRansNx16NoStripe(data []byte) []byte {
 		packed, packMeta := packNx16Encode(data, nsyms)
 		encoded := encodeRansNx16Order0Core(packed)
 		flags := byte(ransOrderPack)
+		if len(packed) == 0 {
+			// One distinct symbol packs to nothing. Mark the empty payload
+			// as stored raw (CAT), as htslib does: htscodecs will not
+			// rANS-decode zero bytes, so without CAT it refused the stream
+			// -- and with it every CRAM 3.1 name-tokenizer block, whose
+			// streams are often a single repeated value.
+			flags |= ransOrderCat
+			encoded = nil
+		}
 
 		var out []byte
 		out = append(out, flags)

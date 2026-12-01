@@ -11,6 +11,7 @@ func TestReadCRAMRaw(t *testing.T) {
 	cramFile := "testdata/test_raw.cram"
 	refFile := "testdata/ref.fa"
 
+	needSamtools(t)
 	cmd := exec.Command("samtools", "view", "-T", refFile, cramFile)
 	out, err := cmd.Output()
 	if err != nil {
@@ -55,6 +56,7 @@ func TestReadCRAM(t *testing.T) {
 	refFile := "testdata/ref.fa"
 
 	// Get expected output from samtools.
+	needSamtools(t)
 	cmd := exec.Command("samtools", "view", "-T", refFile, cramFile)
 	out, err := cmd.Output()
 	if err != nil {
@@ -120,6 +122,7 @@ func TestReadCRAMv31Large(t *testing.T) {
 	cramFile := "testdata/test_v31_large.cram"
 	refFile := "testdata/ref.fa"
 
+	needSamtools(t)
 	cmd := exec.Command("samtools", "view", "-T", refFile, cramFile)
 	out, err := cmd.Output()
 	if err != nil {
@@ -164,6 +167,7 @@ func TestReadCRAMv21(t *testing.T) {
 	refFile := "testdata/ref.fa"
 
 	// Get expected output from samtools.
+	needSamtools(t)
 	cmd := exec.Command("samtools", "view", "-T", refFile, cramFile)
 	out, err := cmd.Output()
 	if err != nil {
@@ -322,6 +326,7 @@ func TestCRAMQueryMatchesSamtools(t *testing.T) {
 	refFile := "testdata/ref.fa"
 
 	// Get expected output from samtools for chr1:100-5050.
+	needSamtools(t)
 	cmd := exec.Command("samtools", "view", "-T", refFile, cramFile, "chr1:100-5050")
 	out, err := cmd.Output()
 	if err != nil {
@@ -371,6 +376,7 @@ func TestReadCRAMv31Order1(t *testing.T) {
 	cramFile := "testdata/test_v31_500.cram"
 	refFile := "testdata/ref.fa"
 
+	needSamtools(t)
 	cmd := exec.Command("samtools", "view", "-T", refFile, cramFile)
 	out, err := cmd.Output()
 	if err != nil {
@@ -415,6 +421,7 @@ func TestReadCRAMv31(t *testing.T) {
 	refFile := "testdata/ref.fa"
 
 	// Get expected output from samtools.
+	needSamtools(t)
 	cmd := exec.Command("samtools", "view", "-T", refFile, cramFile)
 	out, err := cmd.Output()
 	if err != nil {
@@ -478,5 +485,15 @@ func TestReadCRAMHeader(t *testing.T) {
 	}
 	if !foundHD {
 		t.Error("missing @HD header line")
+	}
+}
+
+// needSamtools skips a test whose expected output comes from samtools when
+// samtools is not on PATH: there is then no reference to compare against,
+// which is not a failure of the reader. CI installs samtools.
+func needSamtools(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("samtools"); err != nil {
+		t.Skip("samtools not on PATH; it is the reference this test compares against")
 	}
 }

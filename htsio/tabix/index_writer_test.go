@@ -61,6 +61,13 @@ func TestIndexWriterBED(t *testing.T) {
 			t.Errorf("query %s:%d-%d = %v, want [%q]", c.ref, c.start, c.end, got, c.want)
 		}
 	}
+	agreeWithHtslib(t, path, []string{"-p", "bed"},
+		region{"chr1", 99, 100}, region{"chr1", 149, 150}, region{"chr2", 499, 500},
+		region{"chr1", 89, 90}, region{"chr1", 110, 111}, region{"chr1", 155, 156},
+		region{"chr2", 399, 400}, region{"chr2", 600, 601})
+	// Not compared: a contig the index lacks. htslib returns no records;
+	// Query returns an error by design, so that a chr1/1 naming mismatch
+	// cannot pass for an empty region.
 }
 
 func TestIndexWriterVCFWithHeader(t *testing.T) {
@@ -87,6 +94,9 @@ func TestIndexWriterVCFWithHeader(t *testing.T) {
 	if got := queryLines(t, r, "chr1", 99, 100); len(got) != 1 {
 		t.Errorf("chr1 query = %v, want 1 row", got)
 	}
+	agreeWithHtslib(t, path, []string{"-p", "vcf"},
+		region{"chr1", 99, 100}, region{"chr1", 98, 99}, region{"chr1", 100, 101},
+		region{"chr2", 499, 500}, region{"chr2", 0, 499})
 }
 
 // TestIndexWriterUnsorted covers the order check: an unsorted file yields an
@@ -128,6 +138,7 @@ func TestIndexWriterUnsorted(t *testing.T) {
 			if *ue != c.want {
 				t.Errorf("UnsortedError = %+v, want %+v", *ue, c.want)
 			}
+			htslibRefuses(t, path, "-p", "vcf")
 			if ue.Error() != "not coordinate sorted: "+c.wantMsg {
 				t.Errorf("message = %q, want it to end with %q", ue.Error(), c.wantMsg)
 			}
@@ -158,6 +169,7 @@ func TestIndexWriterEqualPositions(t *testing.T) {
 	if got := queryLines(t, r, "chr1", 99, 100); len(got) != 2 {
 		t.Errorf("chr1:100 query = %v, want both records", got)
 	}
+	agreeWithHtslib(t, path, []string{"-p", "vcf"}, region{"chr1", 99, 100}, region{"chr1", 100, 200})
 }
 
 // TestIndexWriterZeroBasedUnsortedPos checks that a BED violation is reported in
@@ -174,6 +186,7 @@ func TestIndexWriterZeroBasedUnsortedPos(t *testing.T) {
 	if ue.Pos != 100 || ue.PrevPos != 300 || ue.Line != 2 {
 		t.Errorf("UnsortedError = %+v, want line 2, 100 after 300", *ue)
 	}
+	htslibRefuses(t, path, "-p", "bed")
 }
 
 // A GTF compressed as a header stream and a body stream, then concatenated,
@@ -218,4 +231,10 @@ func TestIndexWriterConcatenatedStreams(t *testing.T) {
 	if got := queryLines(t, r, "chr1", 0, 1<<29); len(got) != len(lines) {
 		t.Errorf("whole contig: %d records, want %d", len(got), len(lines))
 	}
+	// Every 50 kb window across the join between the two streams.
+	var regions []region
+	for s := 0; s < 1000+3000*100; s += 50_000 {
+		regions = append(regions, region{"chr1", s, s + 50_000})
+	}
+	agreeWithHtslib(t, path, []string{"-p", "gff"}, append(regions, region{"chr1", 999, 1000}, region{"chr1", last - 1, last})...)
 }

@@ -362,17 +362,22 @@ func decodeRansOrder1(data []byte) ([]byte, error) {
 	}
 	data = data[16:]
 
-	// Decode interleaved.
-	out := make([]byte, uncompSize)
-	dataPos := 0
+	// Decode. Order 1 does not interleave byte by byte as order 0 does: the
+	// output is cut into four contiguous quarters, state j decoding quarter j
+	// with its own context (starting at 0), and any remainder past 4*quarter
+	// is decoded by state 3, continuing its context -- htslib's
+	// rans_uncompress_O1. Each step decodes one byte of every quarter, in
+	// state order, which is the order renormalisation reads the stream.
+	n := int(uncompSize)
+	isz4 := n >> 2
+	out := make([]byte, n)
 	var lastSym [4]byte
-
-	for i := 0; i < int(uncompSize); i++ {
-		si := i & 3
+	dataPos := 0
+	decodeOne := func(si, p int) {
 		context := lastSym[si]
 		freq := state[si] & (ransTotFreq - 1)
 		sym := luts[context][freq]
-		out[i] = sym
+		out[p] = sym
 		lastSym[si] = sym
 
 		ds := syms[context][sym]
@@ -383,6 +388,14 @@ func decodeRansOrder1(data []byte) ([]byte, error) {
 			state[si] = (state[si] << 8) | uint32(data[dataPos])
 			dataPos++
 		}
+	}
+	for i := 0; i < isz4; i++ {
+		for si := 0; si < 4; si++ {
+			decodeOne(si, si*isz4+i)
+		}
+	}
+	for p := 4 * isz4; p < n; p++ {
+		decodeOne(3, p)
 	}
 
 	return out, nil

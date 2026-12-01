@@ -1,11 +1,14 @@
 package cram
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/compgenlab/cghts/htsio"
 )
 
 var debugReconstruct = false
@@ -29,6 +32,7 @@ type cramRecord struct {
 
 	// Mate info (downstream)
 	recordsToNextFrag int32
+	mateLinked        bool // mate fields filled in from a linked record in the slice
 
 	// Features
 	features []cramFeature
@@ -36,6 +40,7 @@ type cramRecord struct {
 	// Tags
 	tagDictIdx int32
 	tagValues  map[int32][]byte // key = ITF8 tag key, value = raw tag bytes
+	tagOrder   []int32          // writer: the record's tag keys in SAM order
 
 	// Quality and sequence
 	qualScores []byte
@@ -86,7 +91,107 @@ func decodeSliceRecords(
 		records = append(records, rec)
 	}
 
+	if err := resolveAttachedMates(records); err != nil {
+		return nil, err
+	}
 	return records, nil
+}
+
+// resolveAttachedMates fills in the mate fields of records whose mate is
+// later in the same slice (CF 0x4, "mate downstream"). CRAM stores such a
+// pair as a link -- NF, the number of records to the next fragment -- and no
+// RNEXT, PNEXT, TLEN or mate flags; the decoder rebuilds them from the linked
+// records. This follows htslib's cram_decode_slice: links form a chain that
+// is closed into a loop; TLEN is the template's leftmost start to rightmost
+// end, positive on the record at the leftmost start (on a tie, the first
+// mate) and negative on the others, or 0 if the template spans references or
+// the record or its mate is unmapped; each record takes its next link's
+// position and reference, and that record's strand and mapping as its mate
+// flags. Without this every in-slice pair read back with RNEXT * and PNEXT 0.
+func resolveAttachedMates(recs []cramRecord) error {
+	n := len(recs)
+	mateLine := make([]int, n)
+	for i := range recs {
+		mateLine[i] = -1
+		if recs[i].cramFlags&0x2 == 0 && recs[i].cramFlags&0x4 != 0 {
+			mateLine[i] = i + int(recs[i].recordsToNextFrag) + 1
+			if mateLine[i] >= n {
+				return fmt.Errorf("cram: record %d's mate is %d records on, past the slice's %d", i, recs[i].recordsToNextFrag+1, n)
+			}
+		}
+	}
+	aend := func(r *cramRecord) int32 {
+		if r.bamFlags&0x4 != 0 {
+			return r.alignPos
+		}
+		return int32(htsio.CigarAlignEnd(int(r.alignPos), reconstructCigar(r)))
+	}
+	done := make([]bool, n)
+	for i := range recs {
+		if mateLine[i] < 0 || done[i] {
+			continue
+		}
+		// Walk the chain from its first record, closing it into a loop.
+		aleft, aright := recs[i].alignPos, aend(&recs[i])
+		leftCnt := 0
+		ref := recs[i].refID
+		chain := []int{}
+		for id := i; ; {
+			chain = append(chain, id)
+			r := &recs[id]
+			switch {
+			case r.alignPos < aleft:
+				aleft, leftCnt = r.alignPos, 1
+			case r.alignPos == aleft:
+				leftCnt++
+			}
+			aright = max(aright, aend(r))
+			if r.refID != ref {
+				ref = -1
+			}
+			next := mateLine[id]
+			if next < 0 {
+				mateLine[id] = i
+				break
+			}
+			if next <= id {
+				return fmt.Errorf("cram: record %d links back to record %d", id, next)
+			}
+			id = next
+		}
+		tlen := int32(0)
+		if ref != -1 {
+			tlen = aright - aleft + 1
+		}
+		for _, id := range chain {
+			r := &recs[id]
+			done[id] = true
+			mate := &recs[mateLine[id]]
+			switch {
+			case ref == -1:
+				r.templateSize = 0
+			case r.alignPos == aleft && (leftCnt == 1 || r.bamFlags&0x40 != 0):
+				r.templateSize = tlen
+			default:
+				r.templateSize = -tlen
+			}
+			r.matePos = mate.alignPos
+			r.mateRefID = mate.refID
+			r.mateLinked = true
+			r.bamFlags |= 0x1
+			if mate.bamFlags&0x4 != 0 {
+				r.bamFlags |= 0x8
+				r.templateSize = 0
+			}
+			if r.bamFlags&0x4 != 0 {
+				r.templateSize = 0
+			}
+			if mate.bamFlags&0x10 != 0 {
+				r.bamFlags |= 0x20
+			}
+		}
+	}
+	return nil
 }
 
 func decodeRecord(
@@ -855,12 +960,52 @@ func cramTagToSAM(tk tagKey, raw []byte) (samType byte, samValue string) {
 			bits := uint32(raw[0]) | uint32(raw[1])<<8 | uint32(raw[2])<<16 | uint32(raw[3])<<24
 			return 'f', strconv.FormatFloat(float64(math.Float32frombits(bits)), 'g', -1, 32)
 		}
-	case 'Z': // string
-		return 'Z', string(raw)
+	case 'Z': // string: the BAM encoding ends in a NUL, which is not part of it
+		return 'Z', strings.TrimSuffix(string(raw), "\x00")
 	case 'H': // hex
-		return 'H', string(raw)
-	case 'B': // array — raw bytes include subtype + count + values
+		return 'H', strings.TrimSuffix(string(raw), "\x00")
+	case 'B': // array: subtype, int32 count, then the values, as in BAM
+		if v, ok := bamArrayToSAM(raw); ok {
+			return 'B', v
+		}
 		return 'B', string(raw)
 	}
 	return 'Z', string(raw) // fallback
+}
+
+// bamArrayToSAM renders a BAM-encoded B array -- subtype byte, little-endian
+// int32 count, then the values -- as SAM text ("s,-1,300").
+func bamArrayToSAM(raw []byte) (string, bool) {
+	if len(raw) < 5 {
+		return "", false
+	}
+	sub := raw[0]
+	n := int(binary.LittleEndian.Uint32(raw[1:5]))
+	width := map[byte]int{'c': 1, 'C': 1, 's': 2, 'S': 2, 'i': 4, 'I': 4, 'f': 4}[sub]
+	if width == 0 || n < 0 || len(raw) != 5+n*width {
+		return "", false
+	}
+	var b strings.Builder
+	b.WriteByte(sub)
+	for i := range n {
+		v := raw[5+i*width:]
+		b.WriteByte(',')
+		switch sub {
+		case 'c':
+			b.WriteString(strconv.Itoa(int(int8(v[0]))))
+		case 'C':
+			b.WriteString(strconv.Itoa(int(v[0])))
+		case 's':
+			b.WriteString(strconv.Itoa(int(int16(binary.LittleEndian.Uint16(v)))))
+		case 'S':
+			b.WriteString(strconv.Itoa(int(binary.LittleEndian.Uint16(v))))
+		case 'i':
+			b.WriteString(strconv.Itoa(int(int32(binary.LittleEndian.Uint32(v)))))
+		case 'I':
+			b.WriteString(strconv.FormatUint(uint64(binary.LittleEndian.Uint32(v)), 10))
+		case 'f':
+			b.WriteString(strconv.FormatFloat(float64(math.Float32frombits(binary.LittleEndian.Uint32(v))), 'g', -1, 32))
+		}
+	}
+	return b.String(), true
 }
