@@ -1,48 +1,61 @@
 package bam
 
 import (
-	"container/heap"
+	"bufio"
+	"cmp"
 	"fmt"
 	"io"
-	"iter"
-	"os"
-	"sort"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/compgenlab/cghts/htsio"
+	"github.com/compgenlab/cghts/support/extsort"
 )
 
 const (
 	defaultMaxMemory = 768 * 1024 * 1024
 )
 
-// sortedWriter buffers SamRecords in memory, sorts them, and writes
-// sorted temp BAM files. On Close, temp files are merge-sorted into the
-// final output. Supports coordinate sort and name sort.
+// sortedWriter collects SamRecords and writes them sorted to a BAM file, by
+// coordinate or by name, in the same order as samtools sort (coordinate) or
+// samtools sort -N (name, byte order). Records that do not fit in memory are
+// sorted through extsort: spilled as compressed SAM-text runs and merged.
+//
+// Ties keep input order, so the output is a function of the input alone. The
+// sort used to be unstable, and equal records came out in either order.
 type sortedWriter struct {
 	filename  string
 	outWriter io.Writer // non-nil for FromWriter variant
 	header    *htsio.SamHeader
-	refs      []bamRefInfo
 	refIdx    map[string]int32
 	sortCoord bool
 	threads   int // BGZF compression threads (0 or 1 = single-threaded)
 
-	tmpPrefix string
-	tmpFiles  []string
-	tmpCount  int
+	tmpDir string
+	maxMem int
 
-	buf     []*htsio.SamRecord
-	bufSize int
-	maxMem  int
+	sorter  *extsort.Sorter[*sortRec]
+	arrived int64
 
 	mu     sync.Mutex
 	closed bool
 	err    error
 }
 
+// sortRec is a record with what the order needs besides the record: its
+// input position, for ties, and its reference index from the header.
+type sortRec struct {
+	rec     *htsio.SamRecord
+	arrival int64
+	tid     int32 // -1 for unmapped (RNAME *) or a reference not in the header
+}
+
 // NewSortedWriter creates a sorted BAM writer. If sortCoord is true, records
-// are coordinate-sorted; otherwise name-sorted.
+// are coordinate-sorted; otherwise name-sorted. tmpPrefix, if given, says
+// where temporary files go (its directory is used); by default they go
+// beside the output file.
 func NewSortedWriter(filename string, header *htsio.SamHeader, sortCoord bool, tmpPrefix ...string) (*sortedWriter, error) {
 	prefix := ""
 	if len(tmpPrefix) > 0 {
@@ -52,7 +65,8 @@ func NewSortedWriter(filename string, header *htsio.SamHeader, sortCoord bool, t
 }
 
 // NewSortedWriterFromWriter creates a sorted BAM writer that writes the final
-// output to w. tmpPrefix is optional; if empty, a temp directory is created.
+// output to w. tmpPrefix is optional; if empty, temporary files go to the
+// system temp directory.
 func NewSortedWriterFromWriter(w io.Writer, header *htsio.SamHeader, sortCoord bool, tmpPrefix ...string) (*sortedWriter, error) {
 	prefix := ""
 	if len(tmpPrefix) > 0 {
@@ -67,34 +81,21 @@ func newSortedWriter(filename string, w io.Writer, header *htsio.SamHeader, sort
 		outWriter: w,
 		header:    header,
 		sortCoord: sortCoord,
-		tmpPrefix: tmpPrefix,
 		maxMem:    defaultMaxMemory,
+		refIdx:    make(map[string]int32),
 	}
-
-	if sw.tmpPrefix == "" {
-		if filename != "" {
-			sw.tmpPrefix = filename + ".tmp"
-		} else {
-			dir, err := os.MkdirTemp("", "bam-sort-*")
-			if err != nil {
-				return nil, fmt.Errorf("creating temp dir: %w", err)
-			}
-			sw.tmpPrefix = dir + "/chunk"
-		}
+	switch {
+	case tmpPrefix != "":
+		sw.tmpDir = filepath.Dir(tmpPrefix)
+	case filename != "":
+		// Beside the output: the same filesystem, which has room for it.
+		sw.tmpDir = filepath.Dir(filename)
 	}
-
 	if header != nil {
-		hrefs := header.References()
-		sw.refs = make([]bamRefInfo, len(hrefs))
-		sw.refIdx = make(map[string]int32, len(hrefs))
-		for i, hr := range hrefs {
-			sw.refs[i] = bamRefInfo{name: hr.Name, length: int32(hr.Length)}
+		for i, hr := range header.References() {
 			sw.refIdx[hr.Name] = int32(i)
 		}
-	} else {
-		sw.refIdx = make(map[string]int32)
 	}
-
 	return sw, nil
 }
 
@@ -108,17 +109,18 @@ func (sw *sortedWriter) Write(rec *htsio.SamRecord) error {
 	if sw.err != nil {
 		return sw.err
 	}
-
-	sw.buf = append(sw.buf, rec)
-	sw.bufSize += estimateRecordSize(rec)
-
-	if sw.bufSize >= sw.maxMem {
-		if err := sw.flushBuffer(); err != nil {
-			sw.err = err
-			return err
+	if sw.sorter == nil {
+		compare := sw.compareCoord
+		if !sw.sortCoord {
+			compare = compareName
 		}
+		sw.sorter = extsort.New(compare, sw.codec(), sw.maxMem, sw.tmpDir)
 	}
-
+	sw.arrived++
+	if err := sw.sorter.Add(&sortRec{rec: rec, arrival: sw.arrived, tid: sw.refID(rec)}); err != nil {
+		sw.err = err
+		return err
+	}
 	return nil
 }
 
@@ -130,95 +132,58 @@ func (sw *sortedWriter) Close() error {
 		return nil
 	}
 	sw.closed = true
-
+	if sw.sorter != nil {
+		defer sw.sorter.Remove()
+	}
 	if sw.err != nil {
-		sw.cleanup()
 		return sw.err
 	}
 
-	if len(sw.tmpFiles) == 0 {
-		sw.sortBuffer()
-		w, err := sw.openOutput()
-		if err != nil {
-			return err
-		}
-		for _, rec := range sw.buf {
-			if err := w.Write(rec); err != nil {
-				w.Close()
-				return err
-			}
-		}
-		return w.Close()
-	}
-
-	if len(sw.buf) > 0 {
-		if err := sw.flushBuffer(); err != nil {
-			sw.cleanup()
-			return err
-		}
-	}
-
-	if err := sw.mergeFiles(); err != nil {
-		sw.cleanup()
+	w, err := sw.openOutput()
+	if err != nil {
 		return err
 	}
-
-	sw.cleanup()
-	return nil
+	if sw.sorter != nil {
+		err = sw.sorter.Each(func(r *sortRec) error { return w.Write(r.rec) })
+	}
+	if cerr := w.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
-func (sw *sortedWriter) flushBuffer() error {
-	if len(sw.buf) == 0 {
-		return nil
+// compareCoord is samtools sort's coordinate order: reference in header
+// order, unmapped (no reference) last; then position; then forward strand
+// before reverse; then input order.
+func (sw *sortedWriter) compareCoord(a, b *sortRec) int {
+	if a.tid != b.tid {
+		switch {
+		case a.tid == -1:
+			return 1
+		case b.tid == -1:
+			return -1
+		}
+		return cmp.Compare(a.tid, b.tid)
 	}
-
-	sw.sortBuffer()
-
-	sw.tmpCount++
-	tmpPath := fmt.Sprintf("%s.%05d.bam", sw.tmpPrefix, sw.tmpCount)
-
-	if err := sw.writeBAM(tmpPath, sw.buf); err != nil {
-		return fmt.Errorf("writing temp file %s: %w", tmpPath, err)
+	if c := cmp.Compare(a.rec.Pos, b.rec.Pos); c != 0 {
+		return c
 	}
-
-	sw.tmpFiles = append(sw.tmpFiles, tmpPath)
-	sw.buf = sw.buf[:0]
-	sw.bufSize = 0
-	return nil
+	if c := cmp.Compare(a.rec.Flag&0x10, b.rec.Flag&0x10); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.arrival, b.arrival)
 }
 
-func (sw *sortedWriter) sortBuffer() {
-	if sw.sortCoord {
-		sort.Slice(sw.buf, func(i, j int) bool {
-			return sw.lessCoord(sw.buf[i], sw.buf[j])
-		})
-	} else {
-		sort.Slice(sw.buf, func(i, j int) bool {
-			return sw.lessName(sw.buf[i], sw.buf[j])
-		})
+// compareName is samtools sort -N's order: read name in byte order; then
+// first mate before second (flags 0x40/0x80); then input order.
+func compareName(a, b *sortRec) int {
+	if c := strings.Compare(a.rec.ReadName, b.rec.ReadName); c != 0 {
+		return c
 	}
-}
-
-func (sw *sortedWriter) lessCoord(a, b *htsio.SamRecord) bool {
-	aRef := sw.refID(a)
-	bRef := sw.refID(b)
-
-	aUnmapped := aRef == -1
-	bUnmapped := bRef == -1
-	if aUnmapped != bUnmapped {
-		return !aUnmapped
+	if c := cmp.Compare(a.rec.Flag&0xC0, b.rec.Flag&0xC0); c != 0 {
+		return c
 	}
-	if aRef != bRef {
-		return aRef < bRef
-	}
-	return a.Pos < b.Pos
-}
-
-func (sw *sortedWriter) lessName(a, b *htsio.SamRecord) bool {
-	if a.ReadName != b.ReadName {
-		return a.ReadName < b.ReadName
-	}
-	return a.Flag < b.Flag
+	return cmp.Compare(a.arrival, b.arrival)
 }
 
 func (sw *sortedWriter) refID(rec *htsio.SamRecord) int32 {
@@ -229,6 +194,48 @@ func (sw *sortedWriter) refID(rec *htsio.SamRecord) int32 {
 		return id
 	}
 	return -1
+}
+
+// codec stores a record in a sort run as its input position, a tab, and the
+// record as a SAM line. SAM text is lossless for a SamRecord, which already
+// holds tags in their SAM form (the BAM writer chooses integer widths again
+// either way). Only tags in TagOrder are written, as the BAM writer does.
+func (sw *sortedWriter) codec() extsort.Codec[*sortRec] {
+	return extsort.Codec[*sortRec]{
+		Encode: func(w *bufio.Writer, r *sortRec) {
+			rec := r.rec
+			w.WriteString(strconv.FormatInt(r.arrival, 10))
+			for _, f := range []string{rec.ReadName, strconv.Itoa(rec.Flag), rec.RefName, strconv.Itoa(rec.Pos),
+				strconv.Itoa(rec.MapQ), rec.Cigar, rec.RefNext, strconv.Itoa(rec.PosNext),
+				strconv.Itoa(rec.InsertLen), rec.Seq, rec.Qual} {
+				w.WriteByte('\t')
+				w.WriteString(f)
+			}
+			for _, tag := range rec.TagOrder {
+				if t, ok := rec.Tags[tag]; ok {
+					w.WriteByte('\t')
+					w.WriteString(tag)
+					w.WriteByte(':')
+					w.WriteByte(t.Type)
+					w.WriteByte(':')
+					w.WriteString(t.Value)
+				}
+			}
+		},
+		Decode: func(line string) (*sortRec, error) {
+			a, samLine, ok := strings.Cut(line, "\t")
+			arrival, err := strconv.ParseInt(a, 10, 64)
+			if !ok || err != nil {
+				return nil, fmt.Errorf("malformed sort run line")
+			}
+			rec, err := htsio.ParseSamLine(samLine)
+			if err != nil {
+				return nil, err
+			}
+			return &sortRec{rec: rec, arrival: arrival, tid: sw.refID(rec)}, nil
+		},
+		Size: func(r *sortRec) int { return estimateRecordSize(r.rec) },
+	}
 }
 
 // SetThreads sets the number of BGZF compression threads for output writing.
@@ -245,111 +252,6 @@ func (sw *sortedWriter) openOutput() (*Writer, error) {
 	return NewWriterWithThreads(sw.filename, sw.header, sw.threads)
 }
 
-func (sw *sortedWriter) writeBAM(filename string, records []*htsio.SamRecord) error {
-	w, err := NewWriterWithThreads(filename, sw.header, sw.threads)
-	if err != nil {
-		return err
-	}
-	for _, rec := range records {
-		if err := w.Write(rec); err != nil {
-			w.Close()
-			return err
-		}
-	}
-	return w.Close()
-}
-
-func (sw *sortedWriter) mergeFiles() error {
-	readers := make([]*Reader, len(sw.tmpFiles))
-	for i, path := range sw.tmpFiles {
-		f, err := os.Open(path)
-		if err != nil {
-			for j := 0; j < i; j++ {
-				readers[j].Close()
-			}
-			return fmt.Errorf("opening temp file %s: %w", path, err)
-		}
-		r, err := NewReader(f, path, nil)
-		if err != nil {
-			f.Close()
-			for j := 0; j < i; j++ {
-				readers[j].Close()
-			}
-			return fmt.Errorf("reading temp file %s: %w", path, err)
-		}
-		readers[i] = r
-	}
-	defer func() {
-		for _, r := range readers {
-			r.Close()
-		}
-	}()
-
-	outWriter, err := sw.openOutput()
-	if err != nil {
-		return err
-	}
-
-	type pullReader struct {
-		next func() (*htsio.SamRecord, error, bool)
-		stop func()
-	}
-	pullers := make([]pullReader, len(readers))
-	for i, r := range readers {
-		next, stop := iter.Pull2(r.Records())
-		pullers[i] = pullReader{next: next, stop: stop}
-	}
-	defer func() {
-		for _, p := range pullers {
-			p.stop()
-		}
-	}()
-
-	h := &mergeHeap{less: sw.lessCoord}
-	if !sw.sortCoord {
-		h.less = sw.lessName
-	}
-
-	for i := range pullers {
-		rec, err, ok := pullers[i].next()
-		if !ok {
-			continue
-		}
-		if err != nil {
-			outWriter.Close()
-			return fmt.Errorf("reading from temp file: %w", err)
-		}
-		heap.Push(h, &mergeEntry{rec: rec, readerIdx: i})
-	}
-
-	for h.Len() > 0 {
-		entry := heap.Pop(h).(*mergeEntry)
-		if err := outWriter.Write(entry.rec); err != nil {
-			outWriter.Close()
-			return err
-		}
-
-		rec, err, ok := pullers[entry.readerIdx].next()
-		if !ok {
-			continue
-		}
-		if err != nil {
-			outWriter.Close()
-			return fmt.Errorf("reading from temp file: %w", err)
-		}
-		heap.Push(h, &mergeEntry{rec: rec, readerIdx: entry.readerIdx})
-	}
-
-	return outWriter.Close()
-}
-
-func (sw *sortedWriter) cleanup() {
-	for _, path := range sw.tmpFiles {
-		os.Remove(path)
-	}
-	sw.tmpFiles = nil
-}
-
 func estimateRecordSize(rec *htsio.SamRecord) int {
 	size := 200
 	size += len(rec.ReadName)
@@ -362,37 +264,4 @@ func estimateRecordSize(rec *htsio.SamRecord) int {
 		size += len(k) + len(v.Value) + 16
 	}
 	return size
-}
-
-type mergeEntry struct {
-	rec       *htsio.SamRecord
-	readerIdx int
-}
-
-type mergeHeap struct {
-	entries []*mergeEntry
-	less    func(a, b *htsio.SamRecord) bool
-}
-
-func (h *mergeHeap) Len() int { return len(h.entries) }
-
-func (h *mergeHeap) Less(i, j int) bool {
-	return h.less(h.entries[i].rec, h.entries[j].rec)
-}
-
-func (h *mergeHeap) Swap(i, j int) {
-	h.entries[i], h.entries[j] = h.entries[j], h.entries[i]
-}
-
-func (h *mergeHeap) Push(x interface{}) {
-	h.entries = append(h.entries, x.(*mergeEntry))
-}
-
-func (h *mergeHeap) Pop() interface{} {
-	old := h.entries
-	n := len(old)
-	entry := old[n-1]
-	old[n-1] = nil
-	h.entries = old[:n-1]
-	return entry
 }
