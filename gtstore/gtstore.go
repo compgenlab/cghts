@@ -54,25 +54,11 @@ import (
 // locus so that all but one could answer "not mine".
 
 // StoreManifestFile is the marker that makes a directory an archive.
-//
-// For a while it was gtset.json.gz, named for the CLI while that was called
-// gtset; the project is gtstore again, and so is the marker. Only the file
-// name changed -- its contents and StoreManifestVersion did not -- so an
-// archive bound in that time still opens; see PreviousStoreManifestFile.
 const StoreManifestFile = "gtstore.json.gz"
-
-// PreviousStoreManifestFile is the archive marker's name while the CLI was
-// called gtset. It is read when StoreManifestFile is absent and never written,
-// and WriteStoreManifest removes it once the current marker is in place, so an
-// archive is moved back to gtstore.json.gz by the next bind or attach and no
-// store has to be converted again for a file name. When both exist the current
-// one wins.
-const PreviousStoreManifestFile = "gtset.json.gz"
 
 // StoreManifestVersion is the format version this package writes.
 //
-// 2 is the gtstore rename: the marker became gtstore.json.gz (for a while
-// gtset.json.gz, same contents, see PreviousStoreManifestFile) and the Parquet
+// 2 is the gtstore rename: the marker became gtstore.json.gz and the Parquet
 // metadata keys moved from cgkit.* to gtstore.*. Nothing older is read; a
 // store from before it is reconverted (see LegacyStoreMarker).
 const StoreManifestVersion = 2
@@ -89,8 +75,7 @@ var ErrLegacyStore = errors.New("written before the varstore -> gtstore rename; 
 // archive marker and not the current one.
 func checkLegacyStore(ctx context.Context, base string) error {
 	base = TrimStoreSuffix(base)
-	if tableExists(ctx, joinStore(base, LegacyStoreMarker)) && !tableExists(ctx, StoreManifestPath(base)) &&
-		!tableExists(ctx, joinStore(base, PreviousStoreManifestFile)) {
+	if tableExists(ctx, joinStore(base, LegacyStoreMarker)) && !tableExists(ctx, StoreManifestPath(base)) {
 		return fmt.Errorf("%s: %w", base, ErrLegacyStore)
 	}
 	return nil
@@ -440,15 +425,7 @@ func readStoreManifest(ctx context.Context, base string) (*StoreManifest, error)
 	locator := StoreManifestPath(base)
 	src, err := iosource.Open(ctx, locator)
 	if err != nil {
-		// An archive bound while the CLI was called gtset carries the same
-		// manifest as gtset.json.gz. Only tried when the current one is absent, so
-		// a current archive costs no extra request.
-		prev := joinStore(base, PreviousStoreManifestFile)
-		psrc, perr := iosource.Open(ctx, prev)
-		if perr != nil {
-			return nil, err
-		}
-		src, locator = psrc, prev
+		return nil, err
 	}
 	defer src.Close()
 	size, err := src.Size()
@@ -492,15 +469,7 @@ func WriteStoreManifest(base string, m StoreManifest) error {
 		f.Close()
 		return fmt.Errorf("compressing store manifest: %w", err)
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	// The current marker is in place, so the archive's manifest under its
-	// former name is now only a stale copy. Removing it is tidiness, not
-	// correctness -- the current name always wins on read -- so a failure
-	// here does not fail a write that succeeded.
-	_ = sink.Remove(PreviousStoreManifestFile)
-	return nil
+	return f.Close()
 }
 
 // BuildStore describes an archive over volumes that already exist, verifying that they
